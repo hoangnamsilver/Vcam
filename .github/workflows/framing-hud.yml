@@ -64,7 +64,8 @@ jobs:
             TARGET_CODESIGN=/usr/bin/codesign 'TARGET_CODESIGN_FLAGS=--force --sign - --timestamp=none'
           binary="$(find "$RUNNER_TEMP/hud-stage" -type f -name WBFCVCamSpring.dylib -print)"
           test -f "$binary"
-          lipo -verify_arch arm64 "$binary"
+          architectures=" $(lipo -archs "$binary") "
+          [[ "$architectures" == *" arm64 "* && "$architectures" == *" arm64e "* ]]
           codesign --verify --strict "$binary"
           echo "HUD_BINARY=$binary" >> "$GITHUB_ENV"
       - name: Package only the HUD library
