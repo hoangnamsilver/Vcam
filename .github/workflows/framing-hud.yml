@@ -5,7 +5,7 @@ on:
     branches: [hud-vi-roothide]
     paths:
       - .github/workflows/framing-hud.yml
-      - Vcam-Framing-Photo.patch
+      - Vcam-Framing-Return.patch
 
 permissions:
   contents: read
@@ -29,8 +29,8 @@ jobs:
         working-directory: vcam-base
         run: |
           set -euo pipefail
-          git apply --check ../Vcam-Framing-Photo.patch
-          git apply ../Vcam-Framing-Photo.patch
+          git apply --check ../Vcam-Framing-Return.patch
+          git apply ../Vcam-Framing-Return.patch
       - name: Restore matching roothide toolchain
         id: theos-cache
         uses: actions/cache/restore@v4
@@ -86,7 +86,7 @@ jobs:
         run: |
           set -euo pipefail
           package=com.namapple.wambamvcam.hudvi
-          version=1.0.0-2
+          version=1.0.0-3
           architecture=iphoneos-arm64e
           target=/Library/MobileSubstrate/DynamicLibraries/WBFCVCamSpring.dylib
           staging="$RUNNER_TEMP/hud-deb"
