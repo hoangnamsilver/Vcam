@@ -5,7 +5,7 @@ on:
     branches: [hud-vi-roothide]
     paths:
       - .github/workflows/framing-hud.yml
-      - VincentCam-UI.patch
+      - VincentCam-Responsive.patch
       - VincentApp-source.png
       - VincentHud-source.png
 
@@ -31,8 +31,8 @@ jobs:
         working-directory: vcam-base
         run: |
           set -euo pipefail
-          git apply --check ../VincentCam-UI.patch
-          git apply ../VincentCam-UI.patch
+          git apply --check ../VincentCam-Responsive.patch
+          git apply ../VincentCam-Responsive.patch
       - name: Restore matching roothide toolchain
         id: theos-cache
         uses: actions/cache/restore@v4
@@ -114,7 +114,7 @@ jobs:
         run: |
           set -euo pipefail
           package=com.namapple.wambamvcam.hudvi
-          version=1.0.0-4
+          version=1.0.0-5
           architecture=iphoneos-arm64e
           target=/Library/MobileSubstrate/DynamicLibraries/WBFCVCamSpring.dylib
           staging="$RUNNER_TEMP/hud-deb"
