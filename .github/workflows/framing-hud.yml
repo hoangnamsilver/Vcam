@@ -5,7 +5,9 @@ on:
     branches: [hud-vi-roothide]
     paths:
       - .github/workflows/framing-hud.yml
-      - Vcam-Framing-Return.patch
+      - VincentCam-UI.patch
+      - VincentApp-source.png
+      - VincentHud-source.png
 
 permissions:
   contents: read
@@ -29,8 +31,8 @@ jobs:
         working-directory: vcam-base
         run: |
           set -euo pipefail
-          git apply --check ../Vcam-Framing-Return.patch
-          git apply ../Vcam-Framing-Return.patch
+          git apply --check ../VincentCam-UI.patch
+          git apply ../VincentCam-UI.patch
       - name: Restore matching roothide toolchain
         id: theos-cache
         uses: actions/cache/restore@v4
@@ -82,29 +84,61 @@ jobs:
           codesign --force --sign - --timestamp=none --entitlements VCamApp/entitlements.plist "$bundle/WamBamVCam"
           codesign --verify --strict "$bundle/WamBamVCam"
           echo "PHOTO_APP=$bundle" >> "$GITHUB_ENV"
-      - name: Package HUD and photo picker UI
+      - name: Build Vincent Cam Settings UI
+        working-directory: vcam-base
+        run: |
+          set -euo pipefail
+          export THEOS="$HOME/theos"
+          cp VCamSpringBoard/control VCamPrefs/control
+          make -C VCamPrefs all stage FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide \
+            THEOS_STAGING_DIR="$RUNNER_TEMP/prefs-stage" \
+            TARGET_CODESIGN=/usr/bin/codesign 'TARGET_CODESIGN_FLAGS=--force --sign - --timestamp=none'
+          bundle="$(find "$RUNNER_TEMP/prefs-stage" -type d -name WamBamVCamPrefs.bundle -print)"
+          test -d "$bundle"
+          codesign --verify --strict "$bundle/WamBamVCamPrefs"
+          echo "VINCENT_PREFS=$bundle" >> "$GITHUB_ENV"
+      - name: Check selected logos are checked in
+        id: logos
+        run: |
+          if [[ -s VincentApp-source.png && -s VincentHud-source.png ]]; then
+              echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+              echo "::notice::The source builds. Packaging will run after the two selected PNGs are added."
+          fi
+      - name: Package the Vincent Cam update
+        if: steps.logos.outputs.ready == 'true'
         run: |
           set -euo pipefail
           package=com.namapple.wambamvcam.hudvi
-          version=1.0.0-3
+          version=1.0.0-4
           architecture=iphoneos-arm64e
           target=/Library/MobileSubstrate/DynamicLibraries/WBFCVCamSpring.dylib
           staging="$RUNNER_TEMP/hud-deb"
           app=/Applications/WamBamVCam.app
-          mkdir -p "$staging/DEBIAN" "$(dirname "$staging$target")" "$staging$app" dist
+          entry=/Library/PreferenceLoader/Preferences/WamBamVCam.plist
+          prefs=/Library/PreferenceLoader/Preferences/WamBamVCam/WamBamVCamPrefs.bundle
+          mkdir -p "$staging/DEBIAN" "$(dirname "$staging$target")" "$staging$app" "$staging$prefs" dist
           install -m 0644 "$HUD_BINARY" "$staging$target"
           install -m 0755 "$PHOTO_APP/WamBamVCam" "$staging$app/WamBamVCam"
           install -m 0644 "$PHOTO_APP/Info.plist" "$staging$app/Info.plist"
+          install -m 0644 "vcam-base/layout$entry" "$staging$entry"
+          for filename in WamBamVCamPrefs Root.plist Info.plist; do
+              install -m 0644 "$VINCENT_PREFS/$filename" "$staging$prefs/$filename"
+          done
+          sips -z 120 120 VincentApp-source.png --out "$staging$app/VincentAppIcon@2x.png"
+          sips -z 180 180 VincentApp-source.png --out "$staging$app/VincentAppIcon@3x.png"
+          sips -z 144 144 VincentHud-source.png --out "$staging$app/VincentHud.png"
           cat > "$staging/DEBIAN/control" <<EOF
           Package: $package
-          Name: Wam Bam VCam - Can khung tieng Viet
+          Name: Vincent Cam - Giao dien
           Version: $version
           Architecture: $architecture
           Maintainer: Nam Apple
           Section: Addons
           Depends: com.yiffysec.wambamvcam (= 1.0.0)
-          Description: Vietnamese Framing HUD for SpringBoard.
-           Includes the SpringBoard controls and companion photo picker UI.
+          Conflicts: com.namapple.wambamvcam.settingsvi
+          Description: Vincent Cam Vietnamese app, floating Framing HUD and Settings UI.
+           Requires the original Wam Bam VCam 1.0.0 package.
           EOF
           cat > "$staging/DEBIAN/preinst" <<'EOF'
           #!/bin/sh
@@ -112,9 +146,11 @@ jobs:
           package=com.namapple.wambamvcam.hudvi
           hud=/Library/MobileSubstrate/DynamicLibraries/WBFCVCamSpring.dylib
           app=/Applications/WamBamVCam.app
+          entry=/Library/PreferenceLoader/Preferences/WamBamVCam.plist
+          prefs=/Library/PreferenceLoader/Preferences/WamBamVCam/WamBamVCamPrefs.bundle
           case "${1:-}" in
               install|upgrade)
-                  for path in "$hud" "$app/WamBamVCam" "$app/Info.plist"; do
+                  for path in "$hud" "$app/WamBamVCam" "$app/Info.plist" "$entry" "$prefs/WamBamVCamPrefs" "$prefs/Root.plist" "$prefs/Info.plist"; do
                       owner="$(dpkg-divert --listpackage "$path")"
                       case "$owner" in
                           "$package"|"") ;;
@@ -128,7 +164,7 @@ jobs:
                       done
                   }
                   trap rollback EXIT
-                  for path in "$hud" "$app/WamBamVCam" "$app/Info.plist"; do
+                  for path in "$hud" "$app/WamBamVCam" "$app/Info.plist" "$entry" "$prefs/WamBamVCamPrefs" "$prefs/Root.plist" "$prefs/Info.plist"; do
                       if [ -z "$(dpkg-divert --listpackage "$path")" ]; then
                           dpkg-divert --package "$package" --divert "$path.wambam-original" --rename --add "$path"
                           added="$path $added"
@@ -150,9 +186,11 @@ jobs:
           package=com.namapple.wambamvcam.hudvi
           hud=/Library/MobileSubstrate/DynamicLibraries/WBFCVCamSpring.dylib
           app=/Applications/WamBamVCam.app
+          entry=/Library/PreferenceLoader/Preferences/WamBamVCam.plist
+          prefs=/Library/PreferenceLoader/Preferences/WamBamVCam/WamBamVCamPrefs.bundle
           case "${1:-}" in
               remove|purge|abort-install)
-                  for path in "$app/Info.plist" "$app/WamBamVCam" "$hud"; do
+                  for path in "$prefs/Info.plist" "$prefs/Root.plist" "$prefs/WamBamVCamPrefs" "$entry" "$app/Info.plist" "$app/WamBamVCam" "$hud"; do
                       if [ "$(dpkg-divert --listpackage "$path")" = "$package" ]; then
                           dpkg-divert --package "$package" --divert "$path.wambam-original" --rename --remove "$path"
                       fi
@@ -166,7 +204,7 @@ jobs:
               sh -n "$staging/DEBIAN/$script"
           done
           output="dist/${package}_${version}_${architecture}.deb"
-          python3 - "$staging" "$output" "$target" "$app/WamBamVCam" "$app/Info.plist" <<'PY'
+          python3 - "$staging" "$output" "$target" "$app/WamBamVCam" "$app/Info.plist" "$entry" "$prefs/WamBamVCamPrefs" "$prefs/Root.plist" "$prefs/Info.plist" "$app/VincentAppIcon@2x.png" "$app/VincentAppIcon@3x.png" "$app/VincentHud.png" <<'PY'
           import gzip
           import io
           from pathlib import Path
@@ -205,9 +243,10 @@ jobs:
           output.write_bytes(b"!<arch>\n" + ar_member("debian-binary", b"2.0\n")
                              + ar_member("control.tar.gz", control) + ar_member("data.tar.gz", payload))
           PY
-      - name: Upload HUD installer
+      - name: Upload Vincent Cam installer
+        if: steps.logos.outputs.ready == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: framing-hud-roothide
+          name: vincent-cam-update-roothide
           path: dist/*.deb
           if-no-files-found: error
