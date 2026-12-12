@@ -1,0 +1,136 @@
+name: Framing HUD (roothide)
+
+on:
+  push:
+    branches: [hud-vi-roothide]
+    paths:
+      - .github/workflows/framing-hud.yml
+      - Vcam-Framing-HUD.patch
+
+permissions:
+  contents: read
+
+jobs:
+  hud:
+    runs-on: macos-26-intel
+    timeout-minutes: 35
+    steps:
+      - name: Checkout workflow and patch
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Checkout VCam 1.0.0 source
+        uses: actions/checkout@v4
+        with:
+          ref: 8133dfea934e80796a3788e5b779912e8733a87a
+          path: vcam-base
+          persist-credentials: false
+      - name: Apply HUD source changes
+        working-directory: vcam-base
+        run: |
+          set -euo pipefail
+          git apply --check ../Vcam-Framing-HUD.patch
+          git apply ../Vcam-Framing-HUD.patch
+      - name: Restore matching roothide toolchain
+        id: theos-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/theos
+          key: theos-roothide-${{ runner.os }}-v2
+      - name: Install roothide toolchain
+        if: steps.theos-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          git clone --recursive https://github.com/roothide/theos.git "$HOME/theos"
+          sdk_path="$(xcrun --sdk iphoneos --show-sdk-path)"
+          sdk_version="$(xcrun --sdk iphoneos --show-sdk-version)"
+          mkdir -p "$HOME/theos/sdks"
+          ln -s "$sdk_path" "$HOME/theos/sdks/iPhoneOS$sdk_version.sdk"
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          command -v ldid >/dev/null || brew install ldid
+          command -v dpkg-deb >/dev/null || brew install dpkg
+      - name: Build SpringBoard HUD
+        working-directory: vcam-base
+        run: |
+          set -euo pipefail
+          export THEOS="$HOME/theos"
+          cat > VCamSpringBoard/control <<'EOF'
+          Package: com.namapple.wambamvcam.hudvi
+          Name: Wam Bam VCam - Framing HUD
+          Version: 1.0.0-1
+          Architecture: iphoneos-arm64e
+          Maintainer: Nam Apple
+          Description: SpringBoard Framing HUD.
+          EOF
+          make -C VCamSpringBoard all stage FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide \
+            THEOS_STAGING_DIR="$RUNNER_TEMP/hud-stage"
+          binary="$(find "$RUNNER_TEMP/hud-stage" -type f -name WBFCVCamSpring.dylib -print)"
+          test -f "$binary"
+          lipo -verify_arch arm64 "$binary"
+          echo "HUD_BINARY=$binary" >> "$GITHUB_ENV"
+      - name: Package only the HUD library
+        run: |
+          set -euo pipefail
+          package=com.namapple.wambamvcam.hudvi
+          version=1.0.0-1
+          architecture=iphoneos-arm64e
+          target=/Library/MobileSubstrate/DynamicLibraries/WBFCVCamSpring.dylib
+          staging="$RUNNER_TEMP/hud-deb"
+          mkdir -p "$staging/DEBIAN" "$(dirname "$staging$target")" dist
+          install -m 0644 "$HUD_BINARY" "$staging$target"
+          cat > "$staging/DEBIAN/control" <<EOF
+          Package: $package
+          Name: Wam Bam VCam - Can khung tieng Viet
+          Version: $version
+          Architecture: $architecture
+          Maintainer: Nam Apple
+          Section: Addons
+          Depends: com.yiffysec.wambamvcam (= 1.0.0)
+          Description: Vietnamese Framing HUD for SpringBoard.
+           Contains only the replacement SpringBoard HUD library.
+          EOF
+          cat > "$staging/DEBIAN/preinst" <<'EOF'
+          #!/bin/sh
+          set -eu
+          package=com.namapple.wambamvcam.hudvi
+          target=/Library/MobileSubstrate/DynamicLibraries/WBFCVCamSpring.dylib
+          case "${1:-}" in
+              install|upgrade)
+                  owner="$(dpkg-divert --listpackage "$target")"
+                  case "$owner" in
+                      "$package") ;;
+                      "") dpkg-divert --package "$package" --divert "$target.wambam-original" --rename --add "$target" ;;
+                      *) printf '%s\n' "HUD library already diverted by $owner." >&2; exit 1 ;;
+                  esac
+                  ;;
+          esac
+          EOF
+          cat > "$staging/DEBIAN/postrm" <<'EOF'
+          #!/bin/sh
+          set -eu
+          package=com.namapple.wambamvcam.hudvi
+          target=/Library/MobileSubstrate/DynamicLibraries/WBFCVCamSpring.dylib
+          case "${1:-}" in
+              remove|purge|abort-install)
+                  if [ "$(dpkg-divert --listpackage "$target")" = "$package" ]; then
+                      dpkg-divert --package "$package" --divert "$target.wambam-original" --rename --remove "$target"
+                  fi
+                  ;;
+          esac
+          EOF
+          chmod 0755 "$staging/DEBIAN/preinst" "$staging/DEBIAN/postrm"
+          sh -n "$staging/DEBIAN/preinst"
+          sh -n "$staging/DEBIAN/postrm"
+          output="dist/${package}_${version}_${architecture}.deb"
+          dpkg-deb --root-owner-group -Zgzip --build "$staging" "$output"
+          test "$(dpkg-deb -f "$output" Architecture)" = "$architecture"
+          payload="$(dpkg-deb --fsys-tarfile "$output" | tar -tf - | grep -v '/$')"
+          test "$payload" = ".$target"
+      - name: Upload HUD installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: framing-hud-roothide
+          path: dist/*.deb
+          if-no-files-found: error
