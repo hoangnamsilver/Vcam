@@ -1,0 +1,878 @@
+--- a/Shared/VCamConfig.h
++++ b/Shared/VCamConfig.h
+@@ -56,6 +56,9 @@
+ @property (nonatomic, assign) VCamCameraScope cameraScope;
+ @property (nonatomic, assign) BOOL           advancedHooks;
+ 
++/// Restore all Framing settings and publish them together.
++- (void)resetFraming;
++
+ @property (nonatomic, copy, nullable)   NSString *sourcePath;
+ @property (nonatomic, copy, nullable)   NSString *audioPath;
+ 
+--- a/Shared/VCamConfig.m
++++ b/Shared/VCamConfig.m
+@@ -68,6 +68,21 @@
+ }
+ 
+ // -- raw access ----------------------------------------------------------
++- (void)resetFraming {
++    dispatch_sync(_q, ^{
++        [_dict addEntriesFromDictionary:@{
++            @kVCamPrefRotation: @(VCamRotation0),
++            @kVCamPrefMirrorH: @NO,
++            @kVCamPrefMirrorV: @NO,
++            @kVCamPrefZoom: @(kVCamDefaultZoom),
++            @kVCamPrefPanX: @0,
++            @kVCamPrefPanY: @0,
++            @kVCamPrefFitMode: @(VCamFitFill),
++        }];
++    });
++    [self commit];
++}
++
+ - (id)objectForKey:(NSString *)key {
+     if (!key) return nil;
+     __block id v = nil;
+--- a/Shared/VCamFloatingHUD.h
++++ b/Shared/VCamFloatingHUD.h
+@@ -1,28 +1,11 @@
+-// VCamFloatingHUD.h -- The floating control pill, shared by two hosts
+-//
+-// The exact same window and controls are shown from two places:
+-//   * SpringBoard  -- floats over the home screen and lock screen.
+-//   * every app (via VCamClient) -- floats over THAT app while it is using the
+-//     camera. This is the only way to sit above a foreground app on modern iOS:
+-//     a window created in SpringBoard is composited beneath the app's own scene
+-//     layer, so it is invisible while an app is up. A window created inside the
+-//     app, in the app's own active window scene at UIWindowLevelAlert, is not.
+-//
+-// One implementation, two callers, so the controls never drift apart. The
+-// manager is defensive by construction: every entry point is safe to call from
+-// the main thread at any time, tolerates having no scene, and never throws.
++// VCamFloatingHUD.h -- Framing bubble presented by SpringBoard.
++// The window covers its scene and passes touches through outside the controls.
+ 
+ #pragma once
+ #import <UIKit/UIKit.h>
+ #import "VCamSharedState.h"
+ 
+-// The shared HUD source is compiled into BOTH the SpringBoard tweak and the
+-// per-app client, and the client also loads into SpringBoard. Two dylibs in one
+-// process defining identically-named Objective-C classes makes the runtime
+-// discard one of the duplicates -- which is what silently killed the SpringBoard
+-// HUD. Giving each host its own class names removes the collision. Each Makefile
+-// passes -DVCAM_HUD_HOST=SB or =CL; everything that uses these classes is
+-// compiled with the same value, so the references stay consistent.
++// Prefix the runtime class names using the host's build flag.
+ #ifndef VCAM_HUD_HOST
+ #define VCAM_HUD_HOST Default
+ #endif
+@@ -38,7 +21,7 @@
+ 
+ + (instancetype)shared;
+ 
+-/// Create (if needed) and show the pill in `scene`, or in the process's active
++/// Create (if needed) and show the bubble in `scene`, or in the process's active
+ /// foreground window scene when `scene` is nil. Honours hudEnabled and the
+ /// suppressed flag. Must be called on the main thread.
+ - (void)presentInScene:(nullable UIWindowScene *)scene;
+@@ -49,7 +32,7 @@
+ /// Re-read shared state and update the controls and visibility in place.
+ - (void)refresh;
+ 
+-/// App switcher / lock screen want the pill hidden without destroying it.
++/// App switcher / lock screen hide the bubble without destroying it.
+ - (void)setSuppressed:(BOOL)suppressed;
+ 
+ /// YES once a window exists (whether or not it is currently visible).
+--- a/Shared/VCamFloatingHUD.m
++++ b/Shared/VCamFloatingHUD.m
+@@ -1,298 +1,460 @@
+-// VCamFloatingHUD.m -- see header. One pill, shared by SpringBoard and apps.
++// VCamFloatingHUD.m -- Framing bubble and its floating controls.
+ #import "VCamFloatingHUD.h"
+ #import "VCamConfig.h"
+ #import "VCamTypes.h"
+-#import <objc/runtime.h>
+-
+-// =========================================================================
+-//  Window -- passes touches through everywhere except the control cluster
+-// =========================================================================
++
++static const CGFloat VCamBubbleSize = 48;
++static const CGFloat VCamPanelWidth = 258;
++static const CGFloat VCamPanelHeight = 342;
++static const CGFloat VCamHUDGap = 10;
++static const float VCamFramingMinZoom = 1.0f;
++static const float VCamFramingMaxZoom = 4.0f;
++static NSString * const VCamBubbleSideKey = @"VCamFramingBubbleOnLeft";
++static NSString * const VCamBubbleHeightKey = @"VCamFramingBubbleHeight";
++
++static CGFloat vcam_clamp(CGFloat value, CGFloat minimum, CGFloat maximum) {
++    return MIN(MAX(value, minimum), maximum);
++}
++
+ @interface VCamHUDWindow : UIWindow
+ @end
+ 
+ @implementation VCamHUDWindow
+ 
+-- (instancetype)initWithFrame:(CGRect)frame {
+-    if (!(self = [super initWithFrame:frame])) return nil;
+-    [self configure];
+-    return self;
+-}
+-
+-- (instancetype)initWithWindowScene:(UIWindowScene *)scene {
+-    if (!(self = [super initWithWindowScene:scene])) return nil;
+-    [self configure];
+-    return self;
+-}
+-
+-- (void)configure {
+-    self.windowLevel     = UIWindowLevelAlert + 1000;
+-    self.backgroundColor = UIColor.clearColor;
+-    self.opaque          = NO;
+-    self.clipsToBounds    = YES;
+-}
+-
+ - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+     UIView *hit = [super hitTest:point withEvent:event];
+-    return (hit == self) ? nil : hit;   // outside the pill -> fall through
++    return (hit == self || hit == self.rootViewController.view) ? nil : hit;
+ }
+ 
+ @end
+ 
+-// =========================================================================
+-//  View controller -- the controls
+-// =========================================================================
+ @interface VCamHUDViewController : UIViewController
+ - (void)refresh;
++- (void)collapse;
+ @end
+ 
+ @implementation VCamHUDViewController {
+-    UIButton *_toggleBtn;
+-    UIButton *_pauseBtn;
+-    UIButton *_mirrorBtn;
+-    UIButton *_cameraBtn;
+-    UIButton *_muteBtn;
+-    UIView   *_indicator;
+-    UILabel  *_statusLabel;
+-    CGPoint   _panStartOrigin;
++    UIButton *_bubble;
++    UIScrollView *_panel;
++    UILabel *_heading;
++    UIButton *_mode;
++    UIButton *_reset;
++    UIButton *_close;
++    UIView *_framing;
++    UIView *_quickControls;
++
++    UIButton *_up;
++    UIButton *_left;
++    UIButton *_rotate;
++    UIButton *_right;
++    UIButton *_down;
++    UIButton *_zoomOut;
++    UIButton *_zoomIn;
++    UILabel *_zoomValue;
++    UIView *_divider;
++    UIButton *_mirrorH;
++    UIButton *_mirrorV;
++    UIButton *_fit;
++
++    UIButton *_toggle;
++    UIButton *_pause;
++    UIButton *_camera;
++    UIButton *_mute;
++
++    UIColor *_accent;
++    UIColor *_surface;
++    BOOL _showQuickControls;
++    BOOL _dragging;
++    BOOL _dockLeft;
++    CGFloat _heightFraction;
++    CGPoint _dragOrigin;
+ }
+ 
+ - (void)viewDidLoad {
+     [super viewDidLoad];
+-
+-    self.view.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.78];
+-    self.view.layer.cornerRadius   = 14;
+-    self.view.layer.masksToBounds  = YES;
+-    self.view.layer.borderColor    = [[UIColor whiteColor] colorWithAlphaComponent:0.22].CGColor;
+-    self.view.layer.borderWidth    = 0.5;
+-
+-    _indicator = [[UIView alloc] initWithFrame:CGRectMake(9, 9, 9, 9)];
+-    _indicator.layer.cornerRadius  = 4.5;
+-    _indicator.layer.masksToBounds = YES;
+-    _indicator.backgroundColor     = [UIColor systemGrayColor];
+-    [self.view addSubview:_indicator];
+-
+-    _statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(23, 3, 58, 20)];
+-    _statusLabel.font      = [UIFont systemFontOfSize:10 weight:UIFontWeightSemibold];
+-    _statusLabel.textColor = [UIColor whiteColor];
+-    _statusLabel.text      = @"VCam";
+-    [self.view addSubview:_statusLabel];
+-
+-    _toggleBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+-    _toggleBtn.frame              = CGRectMake(6, 25, 76, 28);
+-    _toggleBtn.layer.cornerRadius = 7;
+-    _toggleBtn.titleLabel.font    = [UIFont systemFontOfSize:12 weight:UIFontWeightBold];
+-    [_toggleBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+-    [_toggleBtn addTarget:self action:@selector(toggleTapped)
+-         forControlEvents:UIControlEventTouchUpInside];
+-    [self.view addSubview:_toggleBtn];
+-
+-    _pauseBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+-    _pauseBtn.frame              = CGRectMake(6, 57, 34, 24);
+-    _pauseBtn.layer.cornerRadius = 6;
+-    _pauseBtn.backgroundColor    = [[UIColor systemOrangeColor] colorWithAlphaComponent:0.85];
+-    _pauseBtn.titleLabel.font    = [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
+-    [_pauseBtn setTitle:@"II" forState:UIControlStateNormal];
+-    [_pauseBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+-    [_pauseBtn addTarget:self action:@selector(pauseTapped)
+-        forControlEvents:UIControlEventTouchUpInside];
+-    [self.view addSubview:_pauseBtn];
+-
+-    _mirrorBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+-    _mirrorBtn.frame              = CGRectMake(48, 57, 34, 24);
+-    _mirrorBtn.layer.cornerRadius = 6;
+-    _mirrorBtn.backgroundColor    = [[UIColor systemPurpleColor] colorWithAlphaComponent:0.85];
+-    _mirrorBtn.titleLabel.font    = [UIFont systemFontOfSize:15 weight:UIFontWeightBold];
+-    [_mirrorBtn setTitle:@"⇄" forState:UIControlStateNormal];
+-    [_mirrorBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+-    [_mirrorBtn addTarget:self action:@selector(mirrorTapped)
+-         forControlEvents:UIControlEventTouchUpInside];
+-    [self.view addSubview:_mirrorBtn];
+-
+-    // Camera scope -- cycles Both / Back / Front. Always visible: it both chooses
+-    // which camera the vcam replaces and is the quickest lever if one camera's
+-    // path misbehaves in an app.
+-    _cameraBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+-    _cameraBtn.frame              = CGRectMake(6, 85, 76, 24);
+-    _cameraBtn.layer.cornerRadius = 6;
+-    _cameraBtn.backgroundColor    = [[UIColor systemTealColor] colorWithAlphaComponent:0.85];
+-    _cameraBtn.titleLabel.font    = [UIFont systemFontOfSize:11 weight:UIFontWeightBold];
+-    [_cameraBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+-    [_cameraBtn addTarget:self action:@selector(cameraTapped)
+-         forControlEvents:UIControlEventTouchUpInside];
+-    [self.view addSubview:_cameraBtn];
+-
+-    // Mute, full width below the others. Shown only in Microphone audio mode;
+-    // the window grows to make room (see -refresh). Starts hidden.
+-    _muteBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+-    _muteBtn.frame              = CGRectMake(6, 113, 76, 24);
+-    _muteBtn.layer.cornerRadius = 6;
+-    _muteBtn.titleLabel.font    = [UIFont systemFontOfSize:11 weight:UIFontWeightBold];
+-    [_muteBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+-    [_muteBtn addTarget:self action:@selector(muteTapped)
+-       forControlEvents:UIControlEventTouchUpInside];
+-    _muteBtn.hidden = YES;
+-    [self.view addSubview:_muteBtn];
+-
+-    UIPanGestureRecognizer *pan =
++    self.view.backgroundColor = UIColor.clearColor;
++    self.view.opaque = NO;
++    _accent = [UIColor colorWithRed:0.43 green:0.94 blue:0.72 alpha:1];
++    _surface = [UIColor colorWithRed:0.07 green:0.10 blue:0.12 alpha:0.94];
++
++    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
++    _dockLeft = [defaults boolForKey:VCamBubbleSideKey];
++    NSNumber *savedHeight = [defaults objectForKey:VCamBubbleHeightKey];
++    _heightFraction = savedHeight ? vcam_clamp(savedHeight.doubleValue, 0, 1) : 0.55;
++
++    _panel = [[UIScrollView alloc] init];
++    _panel.backgroundColor = _surface;
++    _panel.layer.cornerRadius = 20;
++    _panel.layer.borderWidth = 1;
++    _panel.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.15].CGColor;
++    _panel.clipsToBounds = YES;
++    _panel.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
++    _panel.hidden = YES;
++    [self.view addSubview:_panel];
++
++    _heading = [[UILabel alloc] init];
++    _heading.font = [UIFont systemFontOfSize:18 weight:UIFontWeightSemibold];
++    _heading.textColor = UIColor.whiteColor;
++    _heading.accessibilityTraits |= UIAccessibilityTraitHeader;
++    [_panel addSubview:_heading];
++
++    _mode = [self buttonWithIcon:@"slider.horizontal.3" label:@"Điều khiển camera"
++                         action:@selector(switchPage) inView:_panel];
++    _reset = [self buttonWithIcon:@"arrow.uturn.backward" label:@"Đặt lại khung"
++                          action:@selector(resetFraming) inView:_panel];
++    _close = [self buttonWithIcon:@"chevron.right" label:@"Thu gọn bảng căn khung"
++                          action:@selector(togglePanel) inView:_panel];
++
++    _framing = [[UIView alloc] init];
++    [_panel addSubview:_framing];
++    _up = [self buttonWithIcon:@"arrow.up" label:@"Dịch lên" action:@selector(panTapped:) inView:_framing];
++    _left = [self buttonWithIcon:@"arrow.left" label:@"Dịch sang trái" action:@selector(panTapped:) inView:_framing];
++    _rotate = [self buttonWithIcon:@"arrow.clockwise" label:@"Xoay 90 độ"
++                           action:@selector(rotateTapped) inView:_framing];
++    _right = [self buttonWithIcon:@"arrow.right" label:@"Dịch sang phải" action:@selector(panTapped:) inView:_framing];
++    _down = [self buttonWithIcon:@"arrow.down" label:@"Dịch xuống" action:@selector(panTapped:) inView:_framing];
++    _zoomOut = [self buttonWithIcon:@"minus.magnifyingglass" label:@"Thu nhỏ"
++                            action:@selector(zoomTapped:) inView:_framing];
++    _zoomIn = [self buttonWithIcon:@"plus.magnifyingglass" label:@"Phóng to"
++                           action:@selector(zoomTapped:) inView:_framing];
++    _zoomValue = [[UILabel alloc] init];
++    _zoomValue.textAlignment = NSTextAlignmentCenter;
++    _zoomValue.font = [UIFont monospacedDigitSystemFontOfSize:18 weight:UIFontWeightSemibold];
++    _zoomValue.textColor = UIColor.whiteColor;
++    _zoomValue.accessibilityLabel = @"Thu phóng";
++    [_framing addSubview:_zoomValue];
++
++    _divider = [[UIView alloc] init];
++    _divider.userInteractionEnabled = NO;
++    _divider.backgroundColor = [UIColor colorWithWhite:1 alpha:0.14];
++    [_framing addSubview:_divider];
++
++    _mirrorH = [self buttonWithIcon:@"arrow.left.and.right" label:@"Lật ngang"
++                            action:@selector(mirrorHTapped) inView:_framing];
++    _mirrorV = [self buttonWithIcon:@"arrow.up.and.down" label:@"Lật dọc"
++                            action:@selector(mirrorVTapped) inView:_framing];
++    _fit = [self buttonWithIcon:nil label:@"Kiểu căn khung" action:@selector(fitTapped) inView:_framing];
++
++    _quickControls = [[UIView alloc] init];
++    _quickControls.hidden = YES;
++    [_panel addSubview:_quickControls];
++    _toggle = [self buttonWithIcon:nil label:nil action:@selector(toggleTapped) inView:_quickControls];
++    _pause = [self buttonWithIcon:nil label:nil action:@selector(pauseTapped) inView:_quickControls];
++    _camera = [self buttonWithIcon:nil label:nil action:@selector(cameraTapped) inView:_quickControls];
++    _mute = [self buttonWithIcon:nil label:nil action:@selector(muteTapped) inView:_quickControls];
++
++    _bubble = [self buttonWithIcon:@"viewfinder" label:@"Bong bóng căn khung"
++                            action:@selector(togglePanel) inView:self.view];
++    _bubble.backgroundColor = _surface;
++    _bubble.layer.cornerRadius = VCamBubbleSize / 2;
++    _bubble.accessibilityHint = @"Mở bảng căn khung. Kéo sang một trong hai mép màn hình.";
++
++    UIPanGestureRecognizer *drag =
+         [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
+-    [self.view addGestureRecognizer:pan];
+-
++    [_bubble addGestureRecognizer:drag];
+     UILongPressGestureRecognizer *hold =
+-        [[UILongPressGestureRecognizer alloc] initWithTarget:self
+-                                                       action:@selector(handleHold:)];
++        [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleHold:)];
+     hold.minimumPressDuration = 0.8;
+-    [self.view addGestureRecognizer:hold];
+-
+-    [self refresh];
++    [_bubble addGestureRecognizer:hold];
++
++    [self refresh];
++}
++
++- (UIButton *)buttonWithIcon:(NSString *)icon label:(NSString *)label
++                      action:(SEL)action inView:(UIView *)parent {
++    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
++    button.tintColor = UIColor.whiteColor;
++    button.backgroundColor = [UIColor colorWithWhite:1 alpha:0.07];
++    button.layer.cornerRadius = 22;
++    button.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
++    button.titleLabel.adjustsFontSizeToFitWidth = YES;
++    button.titleLabel.minimumScaleFactor = 0.75;
++    [button setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
++    [button setTitleColor:[UIColor colorWithWhite:1 alpha:0.35] forState:UIControlStateDisabled];
++    [self setIcon:icon onButton:button];
++    button.accessibilityLabel = label;
++    [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
++    [parent addSubview:button];
++    return button;
++}
++
++- (void)setIcon:(NSString *)icon onButton:(UIButton *)button {
++    if (!icon) return;
++    UIImageSymbolConfiguration *symbol =
++        [UIImageSymbolConfiguration configurationWithPointSize:18 weight:UIImageSymbolWeightSemibold];
++    [button setImage:[UIImage systemImageNamed:icon withConfiguration:symbol] forState:UIControlStateNormal];
++}
++
++- (CGRect)availableBounds {
++    return CGRectInset(UIEdgeInsetsInsetRect(self.view.bounds, self.view.safeAreaInsets),
++                       VCamHUDGap, VCamHUDGap);
++}
++
++- (void)viewDidLayoutSubviews {
++    [super viewDidLayoutSubviews];
++    CGRect area = [self availableBounds];
++    if (area.size.width < VCamBubbleSize || area.size.height < VCamBubbleSize) return;
++
++    CGFloat minX = CGRectGetMinX(area);
++    CGFloat maxX = CGRectGetMaxX(area) - VCamBubbleSize;
++    CGFloat minY = CGRectGetMinY(area);
++    CGFloat maxY = CGRectGetMaxY(area) - VCamBubbleSize;
++    CGPoint origin = _bubble.frame.origin;
++    if (!_dragging) {
++        origin.x = _dockLeft ? minX : maxX;
++        origin.y = minY + _heightFraction * (maxY - minY);
++    }
++    _bubble.frame = CGRectMake(origin.x, origin.y, VCamBubbleSize, VCamBubbleSize);
++    if (_panel.hidden) return;
++
++    // Use the side opposite the bubble. On a narrow screen, stack the panel
++    // above or below it to keep the bubble and all of the controls reachable.
++    BOOL bubbleOnLeft = CGRectGetMidX(_bubble.frame) < CGRectGetMidX(area);
++    CGFloat width = MIN(VCamPanelWidth, area.size.width);
++    CGFloat sideSpace = bubbleOnLeft
++        ? CGRectGetMaxX(area) - CGRectGetMaxX(_bubble.frame)
++        : CGRectGetMinX(_bubble.frame) - minX;
++    CGFloat panelX;
++    CGFloat panelY;
++    CGFloat panelHeight;
++    CGFloat contentHeight = _showQuickControls ? (_mute.hidden ? 216 : 270) : VCamPanelHeight;
++    if (sideSpace >= width + VCamHUDGap) {
++        panelHeight = MIN(contentHeight, area.size.height);
++        panelX = bubbleOnLeft ? CGRectGetMaxX(_bubble.frame) + VCamHUDGap
++                              : CGRectGetMinX(_bubble.frame) - VCamHUDGap - width;
++        panelY = vcam_clamp(CGRectGetMidY(_bubble.frame) - panelHeight / 2,
++                           minY, CGRectGetMaxY(area) - panelHeight);
++    } else {
++        CGFloat above = CGRectGetMinY(_bubble.frame) - minY;
++        CGFloat below = CGRectGetMaxY(area) - CGRectGetMaxY(_bubble.frame);
++        BOOL placeAbove = above >= below;
++        panelHeight = MIN(contentHeight, MAX(0, MAX(above, below) - VCamHUDGap));
++        panelX = bubbleOnLeft ? minX : CGRectGetMaxX(area) - width;
++        panelY = placeAbove ? CGRectGetMinY(_bubble.frame) - VCamHUDGap - panelHeight
++                            : CGRectGetMaxY(_bubble.frame) + VCamHUDGap;
++    }
++
++    _panel.frame = CGRectMake(panelX, panelY, width, panelHeight);
++    _panel.contentSize = CGSizeMake(width, contentHeight);
++    _panel.scrollEnabled = panelHeight < contentHeight;
++
++    _heading.frame = CGRectMake(16, 6, width - 152, 44);
++    _mode.frame = CGRectMake(width - 136, 6, 44, 44);
++    _reset.frame = CGRectMake(width - 92, 6, 44, 44);
++    _close.frame = CGRectMake(width - 48, 6, 44, 44);
++    _framing.frame = _quickControls.frame = CGRectMake(0, 54, width, contentHeight - 54);
++
++    CGFloat mid = width / 2.0;
++    _up.frame = CGRectMake(mid - 22, 0, 44, 44);
++    _left.frame = CGRectMake(mid - 74, 48, 44, 44);
++    _rotate.frame = CGRectMake(mid - 22, 48, 44, 44);
++    _right.frame = CGRectMake(mid + 30, 48, 44, 44);
++    _down.frame = CGRectMake(mid - 22, 96, 44, 44);
++    _divider.frame = CGRectMake(16, 154, width - 32, 1);
++    _zoomOut.frame = CGRectMake(24, 168, 44, 44);
++    _zoomValue.frame = CGRectMake(76, 168, width - 152, 44);
++    _zoomIn.frame = CGRectMake(width - 68, 168, 44, 44);
++    _mirrorH.frame = CGRectMake(24, 228, 44, 44);
++    _mirrorV.frame = CGRectMake(mid - 22, 228, 44, 44);
++    _fit.frame = CGRectMake(width - 96, 228, 80, 44);
++
++    _toggle.frame = CGRectMake(16, 4, width - 32, 44);
++    _pause.frame = CGRectMake(16, 56, width - 32, 44);
++    _camera.frame = CGRectMake(16, 108, width - 32, 44);
++    _mute.frame = CGRectMake(16, 160, width - 32, 44);
+ }
+ 
+ - (void)refresh {
++    if (!self.isViewLoaded) return;
+     VCamSharedState st;
+     vcam_shm_read(&st);
+ 
+-    if (st.enabled && !st.paused) {
+-        _indicator.backgroundColor   = [UIColor systemGreenColor];
+-        _toggleBtn.backgroundColor   = [UIColor systemGreenColor];
+-        [_toggleBtn setTitle:@"ON" forState:UIControlStateNormal];
+-        _statusLabel.text            = @"Active";
+-    } else if (st.enabled && st.paused) {
+-        _indicator.backgroundColor   = [UIColor systemOrangeColor];
+-        _toggleBtn.backgroundColor   = [UIColor systemOrangeColor];
+-        [_toggleBtn setTitle:@"PAUSED" forState:UIControlStateNormal];
+-        _statusLabel.text            = @"Real cam";
++    UIColor *color = !st.enabled ? UIColor.lightGrayColor
++                                 : (st.paused ? UIColor.systemOrangeColor : _accent);
++    _bubble.tintColor = color;
++    _bubble.layer.borderWidth = 1;
++    _bubble.layer.borderColor = [color colorWithAlphaComponent:0.55].CGColor;
++    _bubble.accessibilityValue = _panel.hidden ? @"Đã thu gọn" : @"Đang mở";
++
++    _heading.text = _showQuickControls ? @"Camera" : @"Căn khung";
++    _framing.hidden = _showQuickControls;
++    _quickControls.hidden = !_showQuickControls;
++    _reset.hidden = _showQuickControls;
++    _mode.accessibilityLabel = _showQuickControls ? @"Căn khung" : @"Điều khiển camera";
++    [self setIcon:(_showQuickControls ? @"viewfinder" : @"slider.horizontal.3") onButton:_mode];
++
++    float zoom = st.zoom;
++    _zoomValue.text = [NSString stringWithFormat:@"%.2f×", zoom];
++    _zoomValue.accessibilityValue = _zoomValue.text;
++    _zoomOut.enabled = zoom > VCamFramingMinZoom + 0.001f;
++    _zoomIn.enabled = zoom < VCamFramingMaxZoom - 0.001f;
++    _rotate.tintColor = _accent;
++    _rotate.accessibilityValue = [NSString stringWithFormat:@"%d độ", (int)st.rotation];
++    [self setMirrorActive:st.mirrorH onButton:_mirrorH];
++    [self setMirrorActive:st.mirrorV onButton:_mirrorV];
++    NSString *fit = st.fitMode == VCamFitFit ? @"Vừa khung" : (st.fitMode == VCamFitStretch ? @"Kéo dãn" : @"Lấp đầy");
++    [_fit setTitle:fit forState:UIControlStateNormal];
++    _fit.accessibilityValue = fit;
++
++    [_toggle setTitle:(st.enabled ? @"Tắt VCam" : @"Bật VCam") forState:UIControlStateNormal];
++    [_pause setTitle:(st.paused ? @"Tiếp tục" : @"Tạm dừng") forState:UIControlStateNormal];
++    _pause.enabled = st.enabled;
++    NSString *scope = st.cameraScope == VCamCameraBack ? @"Sau" :
++                      (st.cameraScope == VCamCameraFront ? @"Trước" : @"Cả hai");
++    [_camera setTitle:[@"Camera: " stringByAppendingString:scope] forState:UIControlStateNormal];
++    _mute.hidden = st.audioMode != VCamAudioMicrophone;
++    [_mute setTitle:(st.audioMuted ? @"Bật tiếng micro" : @"Tắt tiếng micro") forState:UIControlStateNormal];
++    [self.view setNeedsLayout];
++}
++
++- (void)setMirrorActive:(BOOL)active onButton:(UIButton *)button {
++    button.tintColor = active ? _accent : UIColor.whiteColor;
++    button.backgroundColor = active ? [_accent colorWithAlphaComponent:0.16]
++                                    : [UIColor colorWithWhite:1 alpha:0.07];
++    button.accessibilityValue = active ? @"Bật" : @"Tắt";
++}
++
++- (void)collapse {
++    if (!self.isViewLoaded) return;
++    _panel.hidden = YES;
++    _panel.contentOffset = CGPointZero;
++    _showQuickControls = NO;
++    [self refresh];
++}
++
++- (void)togglePanel {
++    if (!_panel.hidden) {
++        [self collapse];
++        return;
++    }
++    _panel.hidden = NO;
++    [self refresh];
++}
++
++- (void)switchPage {
++    _showQuickControls = !_showQuickControls;
++    _panel.contentOffset = CGPointZero;
++    [self refresh];
++}
++
++- (VCamConfig *)currentConfig {
++    VCamConfig *cfg = VCamConfig.shared;
++    [cfg reload];
++    return cfg;
++}
++
++- (void)resetFraming {
++    [[self currentConfig] resetFraming];
++    [self refresh];
++}
++
++- (void)panTapped:(UIButton *)sender {
++    VCamConfig *cfg = [self currentConfig];
++    const float step = 0.10f;
++    if (sender == _left || sender == _right) {
++        cfg.panX += sender == _right ? step : -step;
+     } else {
+-        _indicator.backgroundColor   = [UIColor systemGrayColor];
+-        _toggleBtn.backgroundColor   = [UIColor systemBlueColor];
+-        [_toggleBtn setTitle:@"OFF" forState:UIControlStateNormal];
+-        _statusLabel.text            = @"VCam";
+-    }
+-
+-    _pauseBtn.alpha  = st.enabled ? 1.0 : 0.35;
+-    _mirrorBtn.alpha = st.enabled ? 1.0 : 0.35;
+-    _mirrorBtn.layer.borderWidth = st.mirrorH ? 1.5 : 0.0;
+-    _mirrorBtn.layer.borderColor = [UIColor whiteColor].CGColor;
+-
+-    switch ((VCamCameraScope)st.cameraScope) {
+-        case VCamCameraBack:  [_cameraBtn setTitle:@"CAM: BACK"  forState:UIControlStateNormal]; break;
+-        case VCamCameraFront: [_cameraBtn setTitle:@"CAM: FRONT" forState:UIControlStateNormal]; break;
+-        case VCamCameraBoth:
+-        default:              [_cameraBtn setTitle:@"CAM: BOTH"  forState:UIControlStateNormal]; break;
+-    }
+-    _cameraBtn.alpha = st.enabled ? 1.0 : 0.35;
+-
+-    BOOL micMode = (st.audioMode == VCamAudioMicrophone);
+-    _muteBtn.hidden = !micMode;
+-    if (micMode) {
+-        BOOL muted = (st.audioMuted != 0);
+-        [_muteBtn setTitle:(muted ? @"MIC MUTED" : @"MIC LIVE")
+-                  forState:UIControlStateNormal];
+-        _muteBtn.backgroundColor = muted
+-            ? [UIColor systemRedColor]
+-            : [[UIColor systemGreenColor] colorWithAlphaComponent:0.85];
+-        _muteBtn.alpha = st.enabled ? 1.0 : 0.35;
+-    }
+-
+-    UIWindow *win = self.view.window;
+-    if (win) {
+-        CGFloat wantH = micMode ? 143 : 115;
+-        if (fabs(win.frame.size.height - wantH) > 0.5) {
+-            CGRect f = win.frame;
+-            f.size.height = wantH;
+-            win.frame = f;
+-        }
+-    }
++        cfg.panY += sender == _up ? step : -step;
++    }
++    [self refresh];
++}
++
++- (void)rotateTapped {
++    VCamConfig *cfg = [self currentConfig];
++    cfg.rotation = (VCamRotation)((cfg.rotation + 90) % 360);
++    [self refresh];
++}
++
++- (void)zoomTapped:(UIButton *)sender {
++    VCamConfig *cfg = [self currentConfig];
++    float step = sender == _zoomIn ? 0.10f : -0.10f;
++    cfg.zoom = (float)vcam_clamp(cfg.zoom + step, VCamFramingMinZoom, VCamFramingMaxZoom);
++    [self refresh];
++}
++
++- (void)mirrorHTapped {
++    VCamConfig *cfg = [self currentConfig];
++    cfg.mirrorH = !cfg.mirrorH;
++    [self refresh];
++}
++
++- (void)mirrorVTapped {
++    VCamConfig *cfg = [self currentConfig];
++    cfg.mirrorV = !cfg.mirrorV;
++    [self refresh];
++}
++
++- (void)fitTapped {
++    VCamConfig *cfg = [self currentConfig];
++    cfg.fitMode = (VCamFitMode)((cfg.fitMode + 1) % 3);
++    [self refresh];
+ }
+ 
+ - (void)toggleTapped {
+-    VCamConfig *cfg = [VCamConfig shared];
+-    [cfg reload];
+-    BOOL next = !cfg.enabled;
+-    cfg.paused  = NO;
+-    cfg.enabled = next;        // commits the plist and republishes shared state
+-    [self refresh];
+-    [self haptic:UIImpactFeedbackStyleMedium];
++    VCamConfig *cfg = [self currentConfig];
++    BOOL enabled = !cfg.enabled;
++    cfg.paused = NO;
++    cfg.enabled = enabled;
++    [self refresh];
+ }
+ 
+ - (void)pauseTapped {
+-    VCamConfig *cfg = [VCamConfig shared];
+-    [cfg reload];
++    VCamConfig *cfg = [self currentConfig];
+     if (!cfg.enabled) return;
+     cfg.paused = !cfg.paused;
+     [self refresh];
+-    [self haptic:UIImpactFeedbackStyleLight];
+-}
+-
+-- (void)mirrorTapped {
+-    VCamConfig *cfg = [VCamConfig shared];
+-    [cfg reload];
+-    cfg.mirrorH = !cfg.mirrorH;
+-    [self refresh];
+-    [self haptic:UIImpactFeedbackStyleLight];
++}
++
++- (void)cameraTapped {
++    VCamConfig *cfg = [self currentConfig];
++    cfg.cameraScope = (VCamCameraScope)((cfg.cameraScope + 1) % 3);
++    [self refresh];
+ }
+ 
+ - (void)muteTapped {
+-    VCamConfig *cfg = [VCamConfig shared];
+-    [cfg reload];
+-    if (cfg.audioMode != VCamAudioMicrophone) return;   // mute is mic-only
++    VCamConfig *cfg = [self currentConfig];
++    if (cfg.audioMode != VCamAudioMicrophone) return;
+     cfg.audioMuted = !cfg.audioMuted;
+     [self refresh];
+-    [self haptic:UIImpactFeedbackStyleMedium];
+-}
+-
+-- (void)cameraTapped {
+-    VCamConfig *cfg = [VCamConfig shared];
+-    [cfg reload];
+-    cfg.cameraScope = (VCamCameraScope)((cfg.cameraScope + 1) % 3);  // Both->Back->Front
+-    [self refresh];
+-    [self haptic:UIImpactFeedbackStyleLight];
+-}
+-
+-- (void)haptic:(UIImpactFeedbackStyle)style {
+-    UIImpactFeedbackGenerator *g =
+-        [[UIImpactFeedbackGenerator alloc] initWithStyle:style];
+-    [g impactOccurred];
+-}
+-
+-// Long-press hides the pill until it is explicitly turned back on.
+-- (void)handleHold:(UILongPressGestureRecognizer *)g {
+-    if (g.state != UIGestureRecognizerStateBegan) return;
+-    VCamConfig *cfg = [VCamConfig shared];
++}
++
++- (void)handleHold:(UILongPressGestureRecognizer *)gesture {
++    if (gesture.state != UIGestureRecognizerStateBegan) return;
++    VCamConfig *cfg = [self currentConfig];
+     cfg.hudEnabled = NO;
+-    [[VCamFloatingHUD shared] refresh];
+-}
+-
+-- (void)handlePan:(UIPanGestureRecognizer *)g {
+-    UIWindow *win = self.view.window;
+-    if (!win) return;
+-
+-    if (g.state == UIGestureRecognizerStateBegan) {
+-        _panStartOrigin = win.frame.origin;
++    [VCamFloatingHUD.shared refresh];
++}
++
++- (void)handlePan:(UIPanGestureRecognizer *)gesture {
++    if (gesture.state == UIGestureRecognizerStateBegan) {
++        _dragging = YES;
++        _dragOrigin = _bubble.frame.origin;
+         return;
+     }
+-
+-    CGPoint t = [g translationInView:win];
+-    CGRect f  = win.frame;
+-    f.origin.x = _panStartOrigin.x + t.x;
+-    f.origin.y = _panStartOrigin.y + t.y;
+-
+-    CGRect screen = UIScreen.mainScreen.bounds;
+-    f.origin.x = MAX(0, MIN(f.origin.x, screen.size.width  - f.size.width));
+-    f.origin.y = MAX(0, MIN(f.origin.y, screen.size.height - f.size.height));
+-    win.frame  = f;
+-
+-    if (g.state == UIGestureRecognizerStateEnded ||
+-        g.state == UIGestureRecognizerStateCancelled) {
+-        NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+-        [ud setDouble:f.origin.x forKey:@"VCamHUDX"];
+-        [ud setDouble:f.origin.y forKey:@"VCamHUDY"];
+-    }
++    if (!_dragging) return;
++    CGRect area = [self availableBounds];
++    CGFloat minY = CGRectGetMinY(area);
++    CGFloat maxY = CGRectGetMaxY(area) - VCamBubbleSize;
++    CGPoint delta = [gesture translationInView:self.view];
++    CGRect frame = _bubble.frame;
++    frame.origin.x = vcam_clamp(_dragOrigin.x + delta.x, CGRectGetMinX(area),
++                               CGRectGetMaxX(area) - VCamBubbleSize);
++    frame.origin.y = vcam_clamp(_dragOrigin.y + delta.y, minY, maxY);
++    _bubble.frame = frame;
++
++    if (gesture.state == UIGestureRecognizerStateEnded) {
++        _dockLeft = CGRectGetMidX(frame) < CGRectGetMidX(area);
++        if (maxY > minY) _heightFraction = (frame.origin.y - minY) / (maxY - minY);
++        NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
++        [defaults setBool:_dockLeft forKey:VCamBubbleSideKey];
++        [defaults setDouble:_heightFraction forKey:VCamBubbleHeightKey];
++    }
++    _dragging = gesture.state == UIGestureRecognizerStateChanged;
++    [self.view setNeedsLayout];
+ }
+ 
+ @end
+ 
+-// =========================================================================
+-//  Manager
+-// =========================================================================
+ @implementation VCamFloatingHUD {
+     VCamHUDWindow *_window;
+     BOOL           _suppressed;
+@@ -328,13 +490,6 @@
+     @try {
+         if (_window) { [self refresh]; return; }
+ 
+-        CGRect screen = UIScreen.mainScreen.bounds;
+-        NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+-        CGFloat x = [ud objectForKey:@"VCamHUDX"] ? [ud doubleForKey:@"VCamHUDX"]
+-                                                   : screen.size.width - 100;
+-        CGFloat y = [ud objectForKey:@"VCamHUDY"] ? [ud doubleForKey:@"VCamHUDY"] : 64;
+-        CGRect frame = CGRectMake(x, y, 88, 115);   // -refresh grows it for mic mode
+-
+         UIWindowScene *s = [self resolveScene:scene];
+         // Right after a respring SpringBoard's window scene may not be connected
+         // yet; a scene-less window is invisible on modern iOS. Retry for a while
+@@ -347,14 +502,16 @@
+         }
+         if (s) {
+             _window = [[VCamHUDWindow alloc] initWithWindowScene:s];
+-            _window.frame = frame;
++            _window.frame = s.coordinateSpace.bounds;
+         } else {
+-            _window = [[VCamHUDWindow alloc] initWithFrame:frame];
++            _window = [[VCamHUDWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+         }
++        _window.windowLevel = UIWindowLevelAlert + 1000;
++        _window.backgroundColor = UIColor.clearColor;
++        _window.opaque = NO;
+         _window.rootViewController = [[VCamHUDViewController alloc] init];
+-        _window.hidden = NO;
+-
+-        VCamLogI("VCamHUD: window created at (%.0f, %.0f)", x, y);
++
++        VCamLogI("VCamHUD: Framing bubble created");
+         [self applyVisibility];
+     } @catch (NSException *ex) {
+         VCamLogE("VCamHUD: present threw %{public}@", ex.reason);
+@@ -383,9 +540,13 @@
+     VCamSharedState st;
+     vcam_shm_read(&st);
+     BOOL shouldShow = st.hudEnabled && !_suppressed;
+-    _window.hidden = !shouldShow;
++    VCamHUDViewController *controller = (VCamHUDViewController *)_window.rootViewController;
+     if (shouldShow) {
+-        [(VCamHUDViewController *)_window.rootViewController refresh];
++        _window.hidden = NO;
++        [controller refresh];
++    } else {
++        [controller collapse];
++        _window.hidden = YES;
+     }
+ }
+ 
+--- a/Shared/VCamHUDBridge.m
++++ b/Shared/VCamHUDBridge.m
+@@ -45,13 +45,10 @@
+         case VCamHUDAvailabilityAvailable:
+             return nil;
+         case VCamHUDAvailabilityUnavailable:
+-            return @"The SpringBoard HUD isn't responding, so every control is "
+-                    "being driven from this app instead. Nothing is lost — the "
+-                    "camera override works exactly the same. Use the override "
+-                    "below if you believe the HUD is actually installed.";
++            return @"Bong bóng chưa phản hồi. Có thể dùng các nút trong ứng dụng để điều chỉnh VCam hoặc thử bật lại bong bóng.";
+         case VCamHUDAvailabilityUnknown:
+         default:
+-            return @"Checking whether the SpringBoard HUD is available…";
++            return @"Đang kiểm tra bong bóng trên màn hình chính…";
+     }
+ }
+ 
+--- a/VCamSpringBoard/VCamSpringBoard.x
++++ b/VCamSpringBoard/VCamSpringBoard.x
+@@ -1,10 +1,7 @@
+-// VCamSpringBoard.x -- Floating HUD overlay on the home and lock screens
++// VCamSpringBoard.x -- Floating Framing bubble on the Home Screen
+ //
+-// The HUD here floats over SpringBoard itself. Floating over a foreground APP is
+-// the in-app overlay's job (VCamClient), because a SpringBoard window is
+-// composited beneath an app's own scene on modern iOS. The pill, its controls
+-// and all of its behaviour live in the shared VCamFloatingHUD; this file is just
+-// the SpringBoard-side lifecycle around it.
++// VCamFloatingHUD owns the bubble and its controls. This file handles the
++// SpringBoard lifecycle and keeps the bubble off the lock screen and switcher.
+ //
+ // The HUD is strictly optional. If this dylib never loads -- some roothide setups
+ // do not inject into SpringBoard, the user removed the component, or the window
