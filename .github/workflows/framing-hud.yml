@@ -5,7 +5,7 @@ on:
     branches: [hud-vi-roothide]
     paths:
       - .github/workflows/framing-hud.yml
-      - Vcam-Framing-HUD.patch
+      - Vcam-Framing-Photo.patch
 
 permissions:
   contents: read
@@ -29,8 +29,8 @@ jobs:
         working-directory: vcam-base
         run: |
           set -euo pipefail
-          git apply --check ../Vcam-Framing-HUD.patch
-          git apply ../Vcam-Framing-HUD.patch
+          git apply --check ../Vcam-Framing-Photo.patch
+          git apply ../Vcam-Framing-Photo.patch
       - name: Restore matching roothide toolchain
         id: theos-cache
         uses: actions/cache/restore@v4
@@ -68,16 +68,33 @@ jobs:
           [[ "$architectures" == *" arm64 "* && "$architectures" == *" arm64e "* ]]
           codesign --verify --strict "$binary"
           echo "HUD_BINARY=$binary" >> "$GITHUB_ENV"
-      - name: Package only the HUD library
+      - name: Build photo picker companion UI
+        working-directory: vcam-base
+        run: |
+          set -euo pipefail
+          export THEOS="$HOME/theos"
+          cp VCamSpringBoard/control VCamApp/control
+          make -C VCamApp all stage FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide \
+            THEOS_STAGING_DIR="$RUNNER_TEMP/photo-ui-stage" \
+            TARGET_CODESIGN=/usr/bin/codesign 'TARGET_CODESIGN_FLAGS=--force --sign - --timestamp=none'
+          bundle="$(find "$RUNNER_TEMP/photo-ui-stage" -type d -name WamBamVCam.app -print)"
+          test -d "$bundle"
+          codesign --force --sign - --timestamp=none --entitlements VCamApp/entitlements.plist "$bundle/WamBamVCam"
+          codesign --verify --strict "$bundle/WamBamVCam"
+          echo "PHOTO_APP=$bundle" >> "$GITHUB_ENV"
+      - name: Package HUD and photo picker UI
         run: |
           set -euo pipefail
           package=com.namapple.wambamvcam.hudvi
-          version=1.0.0-1
+          version=1.0.0-2
           architecture=iphoneos-arm64e
           target=/Library/MobileSubstrate/DynamicLibraries/WBFCVCamSpring.dylib
           staging="$RUNNER_TEMP/hud-deb"
-          mkdir -p "$staging/DEBIAN" "$(dirname "$staging$target")" dist
+          app=/Applications/WamBamVCam.app
+          mkdir -p "$staging/DEBIAN" "$(dirname "$staging$target")" "$staging$app" dist
           install -m 0644 "$HUD_BINARY" "$staging$target"
+          install -m 0755 "$PHOTO_APP/WamBamVCam" "$staging$app/WamBamVCam"
+          install -m 0644 "$PHOTO_APP/Info.plist" "$staging$app/Info.plist"
           cat > "$staging/DEBIAN/control" <<EOF
           Package: $package
           Name: Wam Bam VCam - Can khung tieng Viet
@@ -87,42 +104,69 @@ jobs:
           Section: Addons
           Depends: com.yiffysec.wambamvcam (= 1.0.0)
           Description: Vietnamese Framing HUD for SpringBoard.
-           Contains only the replacement SpringBoard HUD library.
+           Includes the SpringBoard controls and companion photo picker UI.
           EOF
           cat > "$staging/DEBIAN/preinst" <<'EOF'
           #!/bin/sh
           set -eu
           package=com.namapple.wambamvcam.hudvi
-          target=/Library/MobileSubstrate/DynamicLibraries/WBFCVCamSpring.dylib
+          hud=/Library/MobileSubstrate/DynamicLibraries/WBFCVCamSpring.dylib
+          app=/Applications/WamBamVCam.app
           case "${1:-}" in
               install|upgrade)
-                  owner="$(dpkg-divert --listpackage "$target")"
-                  case "$owner" in
-                      "$package") ;;
-                      "") dpkg-divert --package "$package" --divert "$target.wambam-original" --rename --add "$target" ;;
-                      *) printf '%s\n' "HUD library already diverted by $owner." >&2; exit 1 ;;
-                  esac
+                  for path in "$hud" "$app/WamBamVCam" "$app/Info.plist"; do
+                      owner="$(dpkg-divert --listpackage "$path")"
+                      case "$owner" in
+                          "$package"|"") ;;
+                          *) printf '%s\n' "UI file already diverted by $owner: $path" >&2; exit 1 ;;
+                      esac
+                  done
+                  added=""
+                  rollback() {
+                      for path in $added; do
+                          dpkg-divert --package "$package" --divert "$path.wambam-original" --rename --remove "$path"
+                      done
+                  }
+                  trap rollback EXIT
+                  for path in "$hud" "$app/WamBamVCam" "$app/Info.plist"; do
+                      if [ -z "$(dpkg-divert --listpackage "$path")" ]; then
+                          dpkg-divert --package "$package" --divert "$path.wambam-original" --rename --add "$path"
+                          added="$path $added"
+                      fi
+                  done
+                  trap - EXIT
                   ;;
           esac
+          EOF
+          cat > "$staging/DEBIAN/postinst" <<'EOF'
+          #!/bin/sh
+          if [ "${1:-}" = configure ]; then
+              uicache --all >/dev/null 2>&1 || uicache >/dev/null 2>&1 || true
+          fi
           EOF
           cat > "$staging/DEBIAN/postrm" <<'EOF'
           #!/bin/sh
           set -eu
           package=com.namapple.wambamvcam.hudvi
-          target=/Library/MobileSubstrate/DynamicLibraries/WBFCVCamSpring.dylib
+          hud=/Library/MobileSubstrate/DynamicLibraries/WBFCVCamSpring.dylib
+          app=/Applications/WamBamVCam.app
           case "${1:-}" in
               remove|purge|abort-install)
-                  if [ "$(dpkg-divert --listpackage "$target")" = "$package" ]; then
-                      dpkg-divert --package "$package" --divert "$target.wambam-original" --rename --remove "$target"
-                  fi
+                  for path in "$app/Info.plist" "$app/WamBamVCam" "$hud"; do
+                      if [ "$(dpkg-divert --listpackage "$path")" = "$package" ]; then
+                          dpkg-divert --package "$package" --divert "$path.wambam-original" --rename --remove "$path"
+                      fi
+                  done
+                  uicache --all >/dev/null 2>&1 || uicache >/dev/null 2>&1 || true
                   ;;
           esac
           EOF
-          chmod 0755 "$staging/DEBIAN/preinst" "$staging/DEBIAN/postrm"
-          sh -n "$staging/DEBIAN/preinst"
-          sh -n "$staging/DEBIAN/postrm"
+          for script in preinst postinst postrm; do
+              chmod 0755 "$staging/DEBIAN/$script"
+              sh -n "$staging/DEBIAN/$script"
+          done
           output="dist/${package}_${version}_${architecture}.deb"
-          python3 - "$staging" "$output" "$target" <<'PY'
+          python3 - "$staging" "$output" "$target" "$app/WamBamVCam" "$app/Info.plist" <<'PY'
           import gzip
           import io
           from pathlib import Path
@@ -130,7 +174,7 @@ jobs:
           import tarfile
 
           root, output = map(Path, sys.argv[1:3])
-          target = sys.argv[3].lstrip("/")
+          targets = [name.lstrip("/") for name in sys.argv[3:]]
 
           def make_tar(paths, prefix):
               buf = io.BytesIO()
@@ -153,11 +197,11 @@ jobs:
 
           controls = root / "DEBIAN"
           control = make_tar(sorted(controls.iterdir()), controls)
-          binary = root / target
-          dirs = list(reversed(binary.parents[:len(binary.relative_to(root).parts) - 1]))
-          payload = make_tar(dirs + [binary], root)
+          files = [root / name for name in targets]
+          dirs = sorted({parent for file in files for parent in file.parents if root in parent.parents})
+          payload = make_tar(dirs + files, root)
           with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as tar:
-              assert [e.name for e in tar if e.isfile()] == ["./" + target]
+              assert [e.name for e in tar if e.isfile()] == ["./" + name for name in targets]
           output.write_bytes(b"!<arch>\n" + ar_member("debian-binary", b"2.0\n")
                              + ar_member("control.tar.gz", control) + ar_member("data.tar.gz", payload))
           PY
