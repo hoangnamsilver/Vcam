@@ -1,0 +1,2286 @@
+--- a/Shared/VCamConfig.h
++++ b/Shared/VCamConfig.h
+@@ -56,6 +56,9 @@
+ @property (nonatomic, assign) VCamCameraScope cameraScope;
+ @property (nonatomic, assign) BOOL           advancedHooks;
+ 
++/// Restore all Framing settings and publish them together.
++- (void)resetFraming;
++
+ @property (nonatomic, copy, nullable)   NSString *sourcePath;
+ @property (nonatomic, copy, nullable)   NSString *audioPath;
+ 
+--- a/Shared/VCamConfig.m
++++ b/Shared/VCamConfig.m
+@@ -68,6 +68,21 @@
+ }
+ 
+ // -- raw access ----------------------------------------------------------
++- (void)resetFraming {
++    dispatch_sync(_q, ^{
++        [_dict addEntriesFromDictionary:@{
++            @kVCamPrefRotation: @(VCamRotation0),
++            @kVCamPrefMirrorH: @NO,
++            @kVCamPrefMirrorV: @NO,
++            @kVCamPrefZoom: @(kVCamDefaultZoom),
++            @kVCamPrefPanX: @0,
++            @kVCamPrefPanY: @0,
++            @kVCamPrefFitMode: @(VCamFitFill),
++        }];
++    });
++    [self commit];
++}
++
+ - (id)objectForKey:(NSString *)key {
+     if (!key) return nil;
+     __block id v = nil;
+--- a/Shared/VCamFloatingHUD.h
++++ b/Shared/VCamFloatingHUD.h
+@@ -1,28 +1,11 @@
+-// VCamFloatingHUD.h -- The floating control pill, shared by two hosts
+-//
+-// The exact same window and controls are shown from two places:
+-//   * SpringBoard  -- floats over the home screen and lock screen.
+-//   * every app (via VCamClient) -- floats over THAT app while it is using the
+-//     camera. This is the only way to sit above a foreground app on modern iOS:
+-//     a window created in SpringBoard is composited beneath the app's own scene
+-//     layer, so it is invisible while an app is up. A window created inside the
+-//     app, in the app's own active window scene at UIWindowLevelAlert, is not.
+-//
+-// One implementation, two callers, so the controls never drift apart. The
+-// manager is defensive by construction: every entry point is safe to call from
+-// the main thread at any time, tolerates having no scene, and never throws.
++// VCamFloatingHUD.h -- Framing bubble presented by SpringBoard.
++// The window covers its scene and passes touches through outside the controls.
+ 
+ #pragma once
+ #import <UIKit/UIKit.h>
+ #import "VCamSharedState.h"
+ 
+-// The shared HUD source is compiled into BOTH the SpringBoard tweak and the
+-// per-app client, and the client also loads into SpringBoard. Two dylibs in one
+-// process defining identically-named Objective-C classes makes the runtime
+-// discard one of the duplicates -- which is what silently killed the SpringBoard
+-// HUD. Giving each host its own class names removes the collision. Each Makefile
+-// passes -DVCAM_HUD_HOST=SB or =CL; everything that uses these classes is
+-// compiled with the same value, so the references stay consistent.
++// Prefix the runtime class names using the host's build flag.
+ #ifndef VCAM_HUD_HOST
+ #define VCAM_HUD_HOST Default
+ #endif
+@@ -38,7 +21,7 @@
+ 
+ + (instancetype)shared;
+ 
+-/// Create (if needed) and show the pill in `scene`, or in the process's active
++/// Create (if needed) and show the bubble in `scene`, or in the process's active
+ /// foreground window scene when `scene` is nil. Honours hudEnabled and the
+ /// suppressed flag. Must be called on the main thread.
+ - (void)presentInScene:(nullable UIWindowScene *)scene;
+@@ -49,7 +32,7 @@
+ /// Re-read shared state and update the controls and visibility in place.
+ - (void)refresh;
+ 
+-/// App switcher / lock screen want the pill hidden without destroying it.
++/// App switcher / lock screen hide the bubble without destroying it.
+ - (void)setSuppressed:(BOOL)suppressed;
+ 
+ /// YES once a window exists (whether or not it is currently visible).
+--- a/Shared/VCamFloatingHUD.m
++++ b/Shared/VCamFloatingHUD.m
+@@ -1,298 +1,555 @@
+-// VCamFloatingHUD.m -- see header. One pill, shared by SpringBoard and apps.
++// VCamFloatingHUD.m -- Framing bubble and its floating controls.
+ #import "VCamFloatingHUD.h"
+ #import "VCamConfig.h"
+ #import "VCamTypes.h"
+-#import <objc/runtime.h>
+-
+-// =========================================================================
+-//  Window -- passes touches through everywhere except the control cluster
+-// =========================================================================
++#import <objc/message.h>
++#import <rootless.h>
++
++static const CGFloat VCamBubbleSize = 48;
++static const CGFloat VCamPanelWidth = 258;
++static const CGFloat VCamPanelHeight = 394;
++static const CGFloat VCamHUDGap = 10;
++static const float VCamFramingMinZoom = 1.0f;
++static const float VCamFramingMaxZoom = 4.0f;
++static NSString * const VCamBubbleSideKey = @"VCamFramingBubbleOnLeft";
++static NSString * const VCamBubbleHeightKey = @"VCamFramingBubbleHeight";
++
++static CGFloat vcam_clamp(CGFloat value, CGFloat minimum, CGFloat maximum) {
++    return MIN(MAX(value, minimum), maximum);
++}
++
++static NSString *vcam_foreground_bundle_id(void) {
++    UIApplication *app = UIApplication.sharedApplication;
++    SEL frontmost = NSSelectorFromString(@"_accessibilityFrontMostApplication");
++    if (![app respondsToSelector:frontmost]) return nil;
++    id foreground = ((id (*)(id, SEL))objc_msgSend)(app, frontmost);
++    SEL identifier = @selector(bundleIdentifier);
++    if (![foreground respondsToSelector:identifier]) return nil;
++    NSString *bundleID = ((id (*)(id, SEL))objc_msgSend)(foreground, identifier);
++    return [bundleID isKindOfClass:NSString.class] && bundleID.length ? bundleID : nil;
++}
++
++static BOOL vcam_open_existing_app(NSString *bundleID) {
++    Class workspaceClass = NSClassFromString(@"LSApplicationWorkspace");
++    SEL defaultWorkspace = NSSelectorFromString(@"defaultWorkspace");
++    SEL open = NSSelectorFromString(@"openApplicationWithBundleID:");
++    if (![workspaceClass respondsToSelector:defaultWorkspace]) return NO;
++    id workspace = ((id (*)(id, SEL))objc_msgSend)(workspaceClass, defaultWorkspace);
++    if (![workspace respondsToSelector:open]) return NO;
++    return ((BOOL (*)(id, SEL, NSString *))objc_msgSend)(workspace, open, bundleID);
++}
++
+ @interface VCamHUDWindow : UIWindow
+ @end
+ 
+ @implementation VCamHUDWindow
+ 
+-- (instancetype)initWithFrame:(CGRect)frame {
+-    if (!(self = [super initWithFrame:frame])) return nil;
+-    [self configure];
+-    return self;
+-}
+-
+-- (instancetype)initWithWindowScene:(UIWindowScene *)scene {
+-    if (!(self = [super initWithWindowScene:scene])) return nil;
+-    [self configure];
+-    return self;
+-}
+-
+-- (void)configure {
+-    self.windowLevel     = UIWindowLevelAlert + 1000;
+-    self.backgroundColor = UIColor.clearColor;
+-    self.opaque          = NO;
+-    self.clipsToBounds    = YES;
+-}
+-
+ - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+     UIView *hit = [super hitTest:point withEvent:event];
+-    return (hit == self) ? nil : hit;   // outside the pill -> fall through
++    return (hit == self || hit == self.rootViewController.view) ? nil : hit;
+ }
+ 
+ @end
+ 
+-// =========================================================================
+-//  View controller -- the controls
+-// =========================================================================
+ @interface VCamHUDViewController : UIViewController
+ - (void)refresh;
++- (void)collapse;
+ @end
+ 
+ @implementation VCamHUDViewController {
+-    UIButton *_toggleBtn;
+-    UIButton *_pauseBtn;
+-    UIButton *_mirrorBtn;
+-    UIButton *_cameraBtn;
+-    UIButton *_muteBtn;
+-    UIView   *_indicator;
+-    UILabel  *_statusLabel;
+-    CGPoint   _panStartOrigin;
++    UIButton *_bubble;
++    UIScrollView *_panel;
++    UILabel *_heading;
++    UIButton *_mode;
++    UIButton *_reset;
++    UIButton *_close;
++    UIView *_framing;
++    UIView *_quickControls;
++
++    UIButton *_up;
++    UIButton *_left;
++    UIButton *_rotate;
++    UIButton *_right;
++    UIButton *_down;
++    UIButton *_zoomOut;
++    UIButton *_zoomIn;
++    UILabel *_zoomValue;
++    UIView *_divider;
++    UIButton *_mirrorH;
++    UIButton *_mirrorV;
++    UIButton *_fit;
++    UIButton *_photo;
++
++    UIButton *_toggle;
++    UIButton *_pause;
++    UIButton *_camera;
++    UIButton *_mute;
++
++    UIColor *_accent;
++    UIColor *_surface;
++    BOOL _showQuickControls;
++    BOOL _dragging;
++    BOOL _dockLeft;
++    CGFloat _heightFraction;
++    CGPoint _dragOrigin;
++    NSString *_photoReturnToken;
++    int _photoReturnObserver;
+ }
+ 
+ - (void)viewDidLoad {
+     [super viewDidLoad];
+-
+-    self.view.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.78];
+-    self.view.layer.cornerRadius   = 14;
+-    self.view.layer.masksToBounds  = YES;
+-    self.view.layer.borderColor    = [[UIColor whiteColor] colorWithAlphaComponent:0.22].CGColor;
+-    self.view.layer.borderWidth    = 0.5;
+-
+-    _indicator = [[UIView alloc] initWithFrame:CGRectMake(9, 9, 9, 9)];
+-    _indicator.layer.cornerRadius  = 4.5;
+-    _indicator.layer.masksToBounds = YES;
+-    _indicator.backgroundColor     = [UIColor systemGrayColor];
+-    [self.view addSubview:_indicator];
+-
+-    _statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(23, 3, 58, 20)];
+-    _statusLabel.font      = [UIFont systemFontOfSize:10 weight:UIFontWeightSemibold];
+-    _statusLabel.textColor = [UIColor whiteColor];
+-    _statusLabel.text      = @"VCam";
+-    [self.view addSubview:_statusLabel];
+-
+-    _toggleBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+-    _toggleBtn.frame              = CGRectMake(6, 25, 76, 28);
+-    _toggleBtn.layer.cornerRadius = 7;
+-    _toggleBtn.titleLabel.font    = [UIFont systemFontOfSize:12 weight:UIFontWeightBold];
+-    [_toggleBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+-    [_toggleBtn addTarget:self action:@selector(toggleTapped)
+-         forControlEvents:UIControlEventTouchUpInside];
+-    [self.view addSubview:_toggleBtn];
+-
+-    _pauseBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+-    _pauseBtn.frame              = CGRectMake(6, 57, 34, 24);
+-    _pauseBtn.layer.cornerRadius = 6;
+-    _pauseBtn.backgroundColor    = [[UIColor systemOrangeColor] colorWithAlphaComponent:0.85];
+-    _pauseBtn.titleLabel.font    = [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
+-    [_pauseBtn setTitle:@"II" forState:UIControlStateNormal];
+-    [_pauseBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+-    [_pauseBtn addTarget:self action:@selector(pauseTapped)
+-        forControlEvents:UIControlEventTouchUpInside];
+-    [self.view addSubview:_pauseBtn];
+-
+-    _mirrorBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+-    _mirrorBtn.frame              = CGRectMake(48, 57, 34, 24);
+-    _mirrorBtn.layer.cornerRadius = 6;
+-    _mirrorBtn.backgroundColor    = [[UIColor systemPurpleColor] colorWithAlphaComponent:0.85];
+-    _mirrorBtn.titleLabel.font    = [UIFont systemFontOfSize:15 weight:UIFontWeightBold];
+-    [_mirrorBtn setTitle:@"⇄" forState:UIControlStateNormal];
+-    [_mirrorBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+-    [_mirrorBtn addTarget:self action:@selector(mirrorTapped)
+-         forControlEvents:UIControlEventTouchUpInside];
+-    [self.view addSubview:_mirrorBtn];
+-
+-    // Camera scope -- cycles Both / Back / Front. Always visible: it both chooses
+-    // which camera the vcam replaces and is the quickest lever if one camera's
+-    // path misbehaves in an app.
+-    _cameraBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+-    _cameraBtn.frame              = CGRectMake(6, 85, 76, 24);
+-    _cameraBtn.layer.cornerRadius = 6;
+-    _cameraBtn.backgroundColor    = [[UIColor systemTealColor] colorWithAlphaComponent:0.85];
+-    _cameraBtn.titleLabel.font    = [UIFont systemFontOfSize:11 weight:UIFontWeightBold];
+-    [_cameraBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+-    [_cameraBtn addTarget:self action:@selector(cameraTapped)
+-         forControlEvents:UIControlEventTouchUpInside];
+-    [self.view addSubview:_cameraBtn];
+-
+-    // Mute, full width below the others. Shown only in Microphone audio mode;
+-    // the window grows to make room (see -refresh). Starts hidden.
+-    _muteBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+-    _muteBtn.frame              = CGRectMake(6, 113, 76, 24);
+-    _muteBtn.layer.cornerRadius = 6;
+-    _muteBtn.titleLabel.font    = [UIFont systemFontOfSize:11 weight:UIFontWeightBold];
+-    [_muteBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+-    [_muteBtn addTarget:self action:@selector(muteTapped)
+-       forControlEvents:UIControlEventTouchUpInside];
+-    _muteBtn.hidden = YES;
+-    [self.view addSubview:_muteBtn];
+-
+-    UIPanGestureRecognizer *pan =
++    self.view.backgroundColor = UIColor.clearColor;
++    self.view.opaque = NO;
++    _accent = [UIColor colorWithRed:0.43 green:0.94 blue:0.72 alpha:1];
++    _surface = [UIColor colorWithRed:0.07 green:0.10 blue:0.12 alpha:0.94];
++
++    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
++    _dockLeft = [defaults boolForKey:VCamBubbleSideKey];
++    NSNumber *savedHeight = [defaults objectForKey:VCamBubbleHeightKey];
++    _heightFraction = savedHeight ? vcam_clamp(savedHeight.doubleValue, 0, 1) : 0.55;
++
++    _panel = [[UIScrollView alloc] init];
++    _panel.backgroundColor = _surface;
++    _panel.layer.cornerRadius = 20;
++    _panel.layer.borderWidth = 1;
++    _panel.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.15].CGColor;
++    _panel.clipsToBounds = YES;
++    _panel.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
++    _panel.hidden = YES;
++    [self.view addSubview:_panel];
++
++    _heading = [[UILabel alloc] init];
++    _heading.font = [UIFont systemFontOfSize:18 weight:UIFontWeightSemibold];
++    _heading.textColor = UIColor.whiteColor;
++    _heading.accessibilityTraits |= UIAccessibilityTraitHeader;
++    [_panel addSubview:_heading];
++
++    _mode = [self buttonWithIcon:@"slider.horizontal.3" label:@"Điều khiển camera"
++                         action:@selector(switchPage) inView:_panel];
++    _reset = [self buttonWithIcon:@"arrow.uturn.backward" label:@"Đặt lại khung"
++                          action:@selector(resetFraming) inView:_panel];
++    _close = [self buttonWithIcon:@"chevron.right" label:@"Thu gọn bảng căn khung"
++                          action:@selector(togglePanel) inView:_panel];
++
++    _framing = [[UIView alloc] init];
++    [_panel addSubview:_framing];
++    _up = [self buttonWithIcon:@"arrow.up" label:@"Dịch lên" action:@selector(panTapped:) inView:_framing];
++    _left = [self buttonWithIcon:@"arrow.left" label:@"Dịch sang trái" action:@selector(panTapped:) inView:_framing];
++    _rotate = [self buttonWithIcon:@"arrow.clockwise" label:@"Xoay 90 độ"
++                           action:@selector(rotateTapped) inView:_framing];
++    _right = [self buttonWithIcon:@"arrow.right" label:@"Dịch sang phải" action:@selector(panTapped:) inView:_framing];
++    _down = [self buttonWithIcon:@"arrow.down" label:@"Dịch xuống" action:@selector(panTapped:) inView:_framing];
++    _zoomOut = [self buttonWithIcon:@"minus.magnifyingglass" label:@"Thu nhỏ"
++                            action:@selector(zoomTapped:) inView:_framing];
++    _zoomIn = [self buttonWithIcon:@"plus.magnifyingglass" label:@"Phóng to"
++                           action:@selector(zoomTapped:) inView:_framing];
++    _zoomValue = [[UILabel alloc] init];
++    _zoomValue.textAlignment = NSTextAlignmentCenter;
++    _zoomValue.font = [UIFont monospacedDigitSystemFontOfSize:18 weight:UIFontWeightSemibold];
++    _zoomValue.textColor = UIColor.whiteColor;
++    _zoomValue.accessibilityLabel = @"Thu phóng";
++    [_framing addSubview:_zoomValue];
++
++    _divider = [[UIView alloc] init];
++    _divider.userInteractionEnabled = NO;
++    _divider.backgroundColor = [UIColor colorWithWhite:1 alpha:0.14];
++    [_framing addSubview:_divider];
++
++    _mirrorH = [self buttonWithIcon:@"arrow.left.and.right" label:@"Lật ngang"
++                            action:@selector(mirrorHTapped) inView:_framing];
++    _mirrorV = [self buttonWithIcon:@"arrow.up.and.down" label:@"Lật dọc"
++                            action:@selector(mirrorVTapped) inView:_framing];
++    _fit = [self buttonWithIcon:nil label:@"Kiểu căn khung" action:@selector(fitTapped) inView:_framing];
++    _photo = [self buttonWithIcon:nil label:@"Chọn ảnh" action:@selector(choosePhoto) inView:_framing];
++    [_photo setTitle:@"Chọn ảnh" forState:UIControlStateNormal];
++
++    _quickControls = [[UIView alloc] init];
++    _quickControls.hidden = YES;
++    [_panel addSubview:_quickControls];
++    _toggle = [self buttonWithIcon:nil label:nil action:@selector(toggleTapped) inView:_quickControls];
++    _pause = [self buttonWithIcon:nil label:nil action:@selector(pauseTapped) inView:_quickControls];
++    _camera = [self buttonWithIcon:nil label:nil action:@selector(cameraTapped) inView:_quickControls];
++    _mute = [self buttonWithIcon:nil label:nil action:@selector(muteTapped) inView:_quickControls];
++
++    _bubble = [self buttonWithIcon:@"viewfinder" label:@"Bong bóng căn khung"
++                            action:@selector(togglePanel) inView:self.view];
++    _bubble.backgroundColor = _surface;
++    _bubble.layer.cornerRadius = VCamBubbleSize / 2;
++    _bubble.accessibilityLabel = @"Bong bóng Vincent Cam";
++    _bubble.accessibilityHint = @"Mở bảng căn khung. Kéo sang một trong hai mép màn hình.";
++    NSString *markPath = ROOT_PATH_NS(@"/Applications/WamBamVCam.app/VincentHud.png");
++    UIImage *mark = [UIImage imageWithContentsOfFile:markPath];
++    if (mark) {
++        CGSize size = CGSizeMake(44, 44);
++        UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:size];
++        UIImage *icon = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
++            [mark drawInRect:(CGRect){CGPointZero, size}];
++        }];
++        [_bubble setImage:[icon imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal]
++                 forState:UIControlStateNormal];
++    }
++
++    UIPanGestureRecognizer *drag =
+         [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
+-    [self.view addGestureRecognizer:pan];
+-
++    [_bubble addGestureRecognizer:drag];
+     UILongPressGestureRecognizer *hold =
+-        [[UILongPressGestureRecognizer alloc] initWithTarget:self
+-                                                       action:@selector(handleHold:)];
++        [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleHold:)];
+     hold.minimumPressDuration = 0.8;
+-    [self.view addGestureRecognizer:hold];
+-
+-    [self refresh];
++    [_bubble addGestureRecognizer:hold];
++
++    [self refresh];
++}
++
++- (UIButton *)buttonWithIcon:(NSString *)icon label:(NSString *)label
++                      action:(SEL)action inView:(UIView *)parent {
++    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
++    button.tintColor = UIColor.whiteColor;
++    button.backgroundColor = [UIColor colorWithWhite:1 alpha:0.07];
++    button.layer.cornerRadius = 22;
++    button.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
++    button.titleLabel.adjustsFontSizeToFitWidth = YES;
++    button.titleLabel.minimumScaleFactor = 0.75;
++    [button setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
++    [button setTitleColor:[UIColor colorWithWhite:1 alpha:0.35] forState:UIControlStateDisabled];
++    [self setIcon:icon onButton:button];
++    button.accessibilityLabel = label;
++    [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
++    [parent addSubview:button];
++    return button;
++}
++
++- (void)setIcon:(NSString *)icon onButton:(UIButton *)button {
++    if (!icon) return;
++    UIImageSymbolConfiguration *symbol =
++        [UIImageSymbolConfiguration configurationWithPointSize:18 weight:UIImageSymbolWeightSemibold];
++    [button setImage:[UIImage systemImageNamed:icon withConfiguration:symbol] forState:UIControlStateNormal];
++}
++
++- (CGRect)availableBounds {
++    return CGRectInset(UIEdgeInsetsInsetRect(self.view.bounds, self.view.safeAreaInsets),
++                       VCamHUDGap, VCamHUDGap);
++}
++
++- (void)viewDidLayoutSubviews {
++    [super viewDidLayoutSubviews];
++    CGRect area = [self availableBounds];
++    if (area.size.width < VCamBubbleSize || area.size.height < VCamBubbleSize) return;
++
++    CGFloat minX = CGRectGetMinX(area);
++    CGFloat maxX = CGRectGetMaxX(area) - VCamBubbleSize;
++    CGFloat minY = CGRectGetMinY(area);
++    CGFloat maxY = CGRectGetMaxY(area) - VCamBubbleSize;
++    CGPoint origin = _bubble.frame.origin;
++    if (!_dragging) {
++        origin.x = _dockLeft ? minX : maxX;
++        origin.y = minY + _heightFraction * (maxY - minY);
++    }
++    _bubble.frame = CGRectMake(origin.x, origin.y, VCamBubbleSize, VCamBubbleSize);
++    if (_panel.hidden) return;
++
++    // Use the side opposite the bubble. On a narrow screen, stack the panel
++    // above or below it to keep the bubble and all of the controls reachable.
++    BOOL bubbleOnLeft = CGRectGetMidX(_bubble.frame) < CGRectGetMidX(area);
++    CGFloat width = MIN(VCamPanelWidth, area.size.width);
++    CGFloat sideSpace = bubbleOnLeft
++        ? CGRectGetMaxX(area) - CGRectGetMaxX(_bubble.frame)
++        : CGRectGetMinX(_bubble.frame) - minX;
++    CGFloat panelX;
++    CGFloat panelY;
++    CGFloat panelHeight;
++    CGFloat contentHeight = _showQuickControls ? (_mute.hidden ? 216 : 270) : VCamPanelHeight;
++    if (sideSpace >= width + VCamHUDGap) {
++        panelHeight = MIN(contentHeight, area.size.height);
++        panelX = bubbleOnLeft ? CGRectGetMaxX(_bubble.frame) + VCamHUDGap
++                              : CGRectGetMinX(_bubble.frame) - VCamHUDGap - width;
++        panelY = vcam_clamp(CGRectGetMidY(_bubble.frame) - panelHeight / 2,
++                           minY, CGRectGetMaxY(area) - panelHeight);
++    } else {
++        CGFloat above = CGRectGetMinY(_bubble.frame) - minY;
++        CGFloat below = CGRectGetMaxY(area) - CGRectGetMaxY(_bubble.frame);
++        BOOL placeAbove = above >= below;
++        panelHeight = MIN(contentHeight, MAX(0, MAX(above, below) - VCamHUDGap));
++        panelX = bubbleOnLeft ? minX : CGRectGetMaxX(area) - width;
++        panelY = placeAbove ? CGRectGetMinY(_bubble.frame) - VCamHUDGap - panelHeight
++                            : CGRectGetMaxY(_bubble.frame) + VCamHUDGap;
++    }
++
++    _panel.frame = CGRectMake(panelX, panelY, width, panelHeight);
++    _panel.contentSize = CGSizeMake(width, contentHeight);
++    _panel.scrollEnabled = panelHeight < contentHeight;
++
++    _heading.frame = CGRectMake(16, 6, width - 152, 44);
++    _mode.frame = CGRectMake(width - 136, 6, 44, 44);
++    _reset.frame = CGRectMake(width - 92, 6, 44, 44);
++    _close.frame = CGRectMake(width - 48, 6, 44, 44);
++    _framing.frame = _quickControls.frame = CGRectMake(0, 54, width, contentHeight - 54);
++
++    CGFloat mid = width / 2.0;
++    _up.frame = CGRectMake(mid - 22, 0, 44, 44);
++    _left.frame = CGRectMake(mid - 74, 48, 44, 44);
++    _rotate.frame = CGRectMake(mid - 22, 48, 44, 44);
++    _right.frame = CGRectMake(mid + 30, 48, 44, 44);
++    _down.frame = CGRectMake(mid - 22, 96, 44, 44);
++    _divider.frame = CGRectMake(16, 154, width - 32, 1);
++    _zoomOut.frame = CGRectMake(24, 168, 44, 44);
++    _zoomValue.frame = CGRectMake(76, 168, width - 152, 44);
++    _zoomIn.frame = CGRectMake(width - 68, 168, 44, 44);
++    _mirrorH.frame = CGRectMake(24, 228, 44, 44);
++    _mirrorV.frame = CGRectMake(mid - 22, 228, 44, 44);
++    _fit.frame = CGRectMake(width - 96, 228, 80, 44);
++    _photo.frame = CGRectMake(24, 284, width - 48, 44);
++
++    _toggle.frame = CGRectMake(16, 4, width - 32, 44);
++    _pause.frame = CGRectMake(16, 56, width - 32, 44);
++    _camera.frame = CGRectMake(16, 108, width - 32, 44);
++    _mute.frame = CGRectMake(16, 160, width - 32, 44);
+ }
+ 
+ - (void)refresh {
++    if (!self.isViewLoaded) return;
+     VCamSharedState st;
+     vcam_shm_read(&st);
+ 
+-    if (st.enabled && !st.paused) {
+-        _indicator.backgroundColor   = [UIColor systemGreenColor];
+-        _toggleBtn.backgroundColor   = [UIColor systemGreenColor];
+-        [_toggleBtn setTitle:@"ON" forState:UIControlStateNormal];
+-        _statusLabel.text            = @"Active";
+-    } else if (st.enabled && st.paused) {
+-        _indicator.backgroundColor   = [UIColor systemOrangeColor];
+-        _toggleBtn.backgroundColor   = [UIColor systemOrangeColor];
+-        [_toggleBtn setTitle:@"PAUSED" forState:UIControlStateNormal];
+-        _statusLabel.text            = @"Real cam";
++    UIColor *color = !st.enabled ? UIColor.lightGrayColor
++                                 : (st.paused ? UIColor.systemOrangeColor : _accent);
++    _bubble.tintColor = color;
++    _bubble.layer.borderWidth = 1;
++    _bubble.layer.borderColor = [color colorWithAlphaComponent:0.55].CGColor;
++    _bubble.accessibilityValue = _panel.hidden ? @"Đã thu gọn" : @"Đang mở";
++
++    _heading.text = _showQuickControls ? @"Camera" : @"Căn khung";
++    _framing.hidden = _showQuickControls;
++    _quickControls.hidden = !_showQuickControls;
++    _reset.hidden = _showQuickControls;
++    _mode.accessibilityLabel = _showQuickControls ? @"Căn khung" : @"Điều khiển camera";
++    [self setIcon:(_showQuickControls ? @"viewfinder" : @"slider.horizontal.3") onButton:_mode];
++
++    float zoom = st.zoom;
++    _zoomValue.text = [NSString stringWithFormat:@"%.2f×", zoom];
++    _zoomValue.accessibilityValue = _zoomValue.text;
++    _zoomOut.enabled = zoom > VCamFramingMinZoom + 0.001f;
++    _zoomIn.enabled = zoom < VCamFramingMaxZoom - 0.001f;
++    _rotate.tintColor = _accent;
++    _rotate.accessibilityValue = [NSString stringWithFormat:@"%d độ", (int)st.rotation];
++    [self setMirrorActive:st.mirrorH onButton:_mirrorH];
++    [self setMirrorActive:st.mirrorV onButton:_mirrorV];
++    NSString *fit = st.fitMode == VCamFitFit ? @"Vừa khung" : (st.fitMode == VCamFitStretch ? @"Kéo dãn" : @"Lấp đầy");
++    [_fit setTitle:fit forState:UIControlStateNormal];
++    _fit.accessibilityValue = fit;
++
++    [_toggle setTitle:(st.enabled ? @"Tắt Vincent Cam" : @"Bật Vincent Cam") forState:UIControlStateNormal];
++    [_pause setTitle:(st.paused ? @"Tiếp tục" : @"Tạm dừng") forState:UIControlStateNormal];
++    _pause.enabled = st.enabled;
++    NSString *scope = st.cameraScope == VCamCameraBack ? @"Sau" :
++                      (st.cameraScope == VCamCameraFront ? @"Trước" : @"Cả hai");
++    [_camera setTitle:[@"Camera: " stringByAppendingString:scope] forState:UIControlStateNormal];
++    _mute.hidden = st.audioMode != VCamAudioMicrophone;
++    [_mute setTitle:(st.audioMuted ? @"Bật tiếng micro" : @"Tắt tiếng micro") forState:UIControlStateNormal];
++    [self.view setNeedsLayout];
++}
++
++- (void)setMirrorActive:(BOOL)active onButton:(UIButton *)button {
++    button.tintColor = active ? _accent : UIColor.whiteColor;
++    button.backgroundColor = active ? [_accent colorWithAlphaComponent:0.16]
++                                    : [UIColor colorWithWhite:1 alpha:0.07];
++    button.accessibilityValue = active ? @"Bật" : @"Tắt";
++}
++
++- (void)collapse {
++    if (!self.isViewLoaded) return;
++    _panel.hidden = YES;
++    _panel.contentOffset = CGPointZero;
++    _showQuickControls = NO;
++    [self refresh];
++}
++
++- (void)togglePanel {
++    if (!_panel.hidden) {
++        [self collapse];
++        return;
++    }
++    _panel.hidden = NO;
++    [self refresh];
++}
++
++- (void)switchPage {
++    _showQuickControls = !_showQuickControls;
++    _panel.contentOffset = CGPointZero;
++    [self refresh];
++}
++
++- (VCamConfig *)currentConfig {
++    VCamConfig *cfg = VCamConfig.shared;
++    [cfg reload];
++    return cfg;
++}
++
++- (void)resetFraming {
++    [[self currentConfig] resetFraming];
++    [self refresh];
++}
++
++- (void)panTapped:(UIButton *)sender {
++    VCamConfig *cfg = [self currentConfig];
++    const float step = 0.10f;
++    if (sender == _left || sender == _right) {
++        cfg.panX += sender == _right ? step : -step;
+     } else {
+-        _indicator.backgroundColor   = [UIColor systemGrayColor];
+-        _toggleBtn.backgroundColor   = [UIColor systemBlueColor];
+-        [_toggleBtn setTitle:@"OFF" forState:UIControlStateNormal];
+-        _statusLabel.text            = @"VCam";
+-    }
+-
+-    _pauseBtn.alpha  = st.enabled ? 1.0 : 0.35;
+-    _mirrorBtn.alpha = st.enabled ? 1.0 : 0.35;
+-    _mirrorBtn.layer.borderWidth = st.mirrorH ? 1.5 : 0.0;
+-    _mirrorBtn.layer.borderColor = [UIColor whiteColor].CGColor;
+-
+-    switch ((VCamCameraScope)st.cameraScope) {
+-        case VCamCameraBack:  [_cameraBtn setTitle:@"CAM: BACK"  forState:UIControlStateNormal]; break;
+-        case VCamCameraFront: [_cameraBtn setTitle:@"CAM: FRONT" forState:UIControlStateNormal]; break;
+-        case VCamCameraBoth:
+-        default:              [_cameraBtn setTitle:@"CAM: BOTH"  forState:UIControlStateNormal]; break;
+-    }
+-    _cameraBtn.alpha = st.enabled ? 1.0 : 0.35;
+-
+-    BOOL micMode = (st.audioMode == VCamAudioMicrophone);
+-    _muteBtn.hidden = !micMode;
+-    if (micMode) {
+-        BOOL muted = (st.audioMuted != 0);
+-        [_muteBtn setTitle:(muted ? @"MIC MUTED" : @"MIC LIVE")
+-                  forState:UIControlStateNormal];
+-        _muteBtn.backgroundColor = muted
+-            ? [UIColor systemRedColor]
+-            : [[UIColor systemGreenColor] colorWithAlphaComponent:0.85];
+-        _muteBtn.alpha = st.enabled ? 1.0 : 0.35;
+-    }
+-
+-    UIWindow *win = self.view.window;
+-    if (win) {
+-        CGFloat wantH = micMode ? 143 : 115;
+-        if (fabs(win.frame.size.height - wantH) > 0.5) {
+-            CGRect f = win.frame;
+-            f.size.height = wantH;
+-            win.frame = f;
++        cfg.panY += sender == _up ? step : -step;
++    }
++    [self refresh];
++}
++
++- (void)rotateTapped {
++    VCamConfig *cfg = [self currentConfig];
++    cfg.rotation = (VCamRotation)((cfg.rotation + 90) % 360);
++    [self refresh];
++}
++
++- (void)zoomTapped:(UIButton *)sender {
++    VCamConfig *cfg = [self currentConfig];
++    float step = sender == _zoomIn ? 0.10f : -0.10f;
++    cfg.zoom = (float)vcam_clamp(cfg.zoom + step, VCamFramingMinZoom, VCamFramingMaxZoom);
++    [self refresh];
++}
++
++- (void)mirrorHTapped {
++    VCamConfig *cfg = [self currentConfig];
++    cfg.mirrorH = !cfg.mirrorH;
++    [self refresh];
++}
++
++- (void)mirrorVTapped {
++    VCamConfig *cfg = [self currentConfig];
++    cfg.mirrorV = !cfg.mirrorV;
++    [self refresh];
++}
++
++- (void)fitTapped {
++    VCamConfig *cfg = [self currentConfig];
++    cfg.fitMode = (VCamFitMode)((cfg.fitMode + 1) % 3);
++    [self refresh];
++}
++
++- (void)choosePhoto {
++    _photo.enabled = NO;
++    [self clearPhotoReturn];
++    NSString *origin = vcam_foreground_bundle_id();
++    BOOL fromApp = origin && ![origin isEqualToString:@"com.apple.springboard"] &&
++        ![origin isEqualToString:@kVCamCompanionBundleID];
++    NSURLComponents *route = [NSURLComponents componentsWithString:@kVCamChoosePhotoURL];
++    if (fromApp) {
++        NSString *token = NSUUID.UUID.UUIDString;
++        route.queryItems = @[[NSURLQueryItem queryItemWithName:@"return" value:token]];
++        NSString *notice = [@kVCamPhotoReturnPrefix stringByAppendingString:token];
++        __weak typeof(self) weakSelf = self;
++        int observer = vcam_notify_observe(notice.UTF8String, dispatch_get_main_queue(), ^{
++            typeof(self) controller = weakSelf;
++            if (!controller || ![controller->_photoReturnToken isEqualToString:token]) return;
++            [controller clearPhotoReturn];
++            if ([vcam_foreground_bundle_id() isEqualToString:@kVCamCompanionBundleID]) {
++                vcam_open_existing_app(origin);
++            }
++        });
++        if (observer >= 0) {
++            _photoReturnObserver = observer;
++            _photoReturnToken = token;
++            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 600 * NSEC_PER_SEC),
++                           dispatch_get_main_queue(), ^{
++                typeof(self) controller = weakSelf;
++                if (controller && [controller->_photoReturnToken isEqualToString:token]) {
++                    [controller clearPhotoReturn];
++                }
++            });
+         }
+     }
++    [UIApplication.sharedApplication openURL:route.URL options:@{} completionHandler:^(BOOL opened) {
++        self->_photo.enabled = YES;
++        if (!opened) {
++            [self clearPhotoReturn];
++            UIAlertController *alert = [UIAlertController
++                alertControllerWithTitle:@"Chưa mở được trình chọn ảnh"
++                message:@"Hãy mở Vincent Cam và chọn ảnh trong mục Nguồn ảnh và video."
++                preferredStyle:UIAlertControllerStyleAlert];
++            [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
++            if (self.view.window && !self.view.window.hidden && !self.presentedViewController) {
++                [self presentViewController:alert animated:YES completion:nil];
++            }
++        }
++    }];
++}
++
++- (void)clearPhotoReturn {
++    if (!_photoReturnToken) return;
++    vcam_notify_cancel(_photoReturnObserver);
++    _photoReturnToken = nil;
+ }
+ 
+ - (void)toggleTapped {
+-    VCamConfig *cfg = [VCamConfig shared];
+-    [cfg reload];
+-    BOOL next = !cfg.enabled;
+-    cfg.paused  = NO;
+-    cfg.enabled = next;        // commits the plist and republishes shared state
+-    [self refresh];
+-    [self haptic:UIImpactFeedbackStyleMedium];
++    VCamConfig *cfg = [self currentConfig];
++    BOOL enabled = !cfg.enabled;
++    cfg.paused = NO;
++    cfg.enabled = enabled;
++    [self refresh];
+ }
+ 
+ - (void)pauseTapped {
+-    VCamConfig *cfg = [VCamConfig shared];
+-    [cfg reload];
++    VCamConfig *cfg = [self currentConfig];
+     if (!cfg.enabled) return;
+     cfg.paused = !cfg.paused;
+     [self refresh];
+-    [self haptic:UIImpactFeedbackStyleLight];
+-}
+-
+-- (void)mirrorTapped {
+-    VCamConfig *cfg = [VCamConfig shared];
+-    [cfg reload];
+-    cfg.mirrorH = !cfg.mirrorH;
+-    [self refresh];
+-    [self haptic:UIImpactFeedbackStyleLight];
++}
++
++- (void)cameraTapped {
++    VCamConfig *cfg = [self currentConfig];
++    cfg.cameraScope = (VCamCameraScope)((cfg.cameraScope + 1) % 3);
++    [self refresh];
+ }
+ 
+ - (void)muteTapped {
+-    VCamConfig *cfg = [VCamConfig shared];
+-    [cfg reload];
+-    if (cfg.audioMode != VCamAudioMicrophone) return;   // mute is mic-only
++    VCamConfig *cfg = [self currentConfig];
++    if (cfg.audioMode != VCamAudioMicrophone) return;
+     cfg.audioMuted = !cfg.audioMuted;
+     [self refresh];
+-    [self haptic:UIImpactFeedbackStyleMedium];
+-}
+-
+-- (void)cameraTapped {
+-    VCamConfig *cfg = [VCamConfig shared];
+-    [cfg reload];
+-    cfg.cameraScope = (VCamCameraScope)((cfg.cameraScope + 1) % 3);  // Both->Back->Front
+-    [self refresh];
+-    [self haptic:UIImpactFeedbackStyleLight];
+-}
+-
+-- (void)haptic:(UIImpactFeedbackStyle)style {
+-    UIImpactFeedbackGenerator *g =
+-        [[UIImpactFeedbackGenerator alloc] initWithStyle:style];
+-    [g impactOccurred];
+-}
+-
+-// Long-press hides the pill until it is explicitly turned back on.
+-- (void)handleHold:(UILongPressGestureRecognizer *)g {
+-    if (g.state != UIGestureRecognizerStateBegan) return;
+-    VCamConfig *cfg = [VCamConfig shared];
++}
++
++- (void)handleHold:(UILongPressGestureRecognizer *)gesture {
++    if (gesture.state != UIGestureRecognizerStateBegan) return;
++    VCamConfig *cfg = [self currentConfig];
+     cfg.hudEnabled = NO;
+-    [[VCamFloatingHUD shared] refresh];
+-}
+-
+-- (void)handlePan:(UIPanGestureRecognizer *)g {
+-    UIWindow *win = self.view.window;
+-    if (!win) return;
+-
+-    if (g.state == UIGestureRecognizerStateBegan) {
+-        _panStartOrigin = win.frame.origin;
++    [VCamFloatingHUD.shared refresh];
++}
++
++- (void)handlePan:(UIPanGestureRecognizer *)gesture {
++    if (gesture.state == UIGestureRecognizerStateBegan) {
++        _dragging = YES;
++        _dragOrigin = _bubble.frame.origin;
+         return;
+     }
+-
+-    CGPoint t = [g translationInView:win];
+-    CGRect f  = win.frame;
+-    f.origin.x = _panStartOrigin.x + t.x;
+-    f.origin.y = _panStartOrigin.y + t.y;
+-
+-    CGRect screen = UIScreen.mainScreen.bounds;
+-    f.origin.x = MAX(0, MIN(f.origin.x, screen.size.width  - f.size.width));
+-    f.origin.y = MAX(0, MIN(f.origin.y, screen.size.height - f.size.height));
+-    win.frame  = f;
+-
+-    if (g.state == UIGestureRecognizerStateEnded ||
+-        g.state == UIGestureRecognizerStateCancelled) {
+-        NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+-        [ud setDouble:f.origin.x forKey:@"VCamHUDX"];
+-        [ud setDouble:f.origin.y forKey:@"VCamHUDY"];
+-    }
++    if (!_dragging) return;
++    CGRect area = [self availableBounds];
++    CGFloat minY = CGRectGetMinY(area);
++    CGFloat maxY = CGRectGetMaxY(area) - VCamBubbleSize;
++    CGPoint delta = [gesture translationInView:self.view];
++    CGRect frame = _bubble.frame;
++    frame.origin.x = vcam_clamp(_dragOrigin.x + delta.x, CGRectGetMinX(area),
++                               CGRectGetMaxX(area) - VCamBubbleSize);
++    frame.origin.y = vcam_clamp(_dragOrigin.y + delta.y, minY, maxY);
++    _bubble.frame = frame;
++
++    if (gesture.state == UIGestureRecognizerStateEnded) {
++        _dockLeft = CGRectGetMidX(frame) < CGRectGetMidX(area);
++        if (maxY > minY) _heightFraction = (frame.origin.y - minY) / (maxY - minY);
++        NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
++        [defaults setBool:_dockLeft forKey:VCamBubbleSideKey];
++        [defaults setDouble:_heightFraction forKey:VCamBubbleHeightKey];
++    }
++    _dragging = gesture.state == UIGestureRecognizerStateChanged;
++    [self.view setNeedsLayout];
+ }
+ 
+ @end
+ 
+-// =========================================================================
+-//  Manager
+-// =========================================================================
+ @implementation VCamFloatingHUD {
+     VCamHUDWindow *_window;
+     BOOL           _suppressed;
+@@ -328,13 +585,6 @@
+     @try {
+         if (_window) { [self refresh]; return; }
+ 
+-        CGRect screen = UIScreen.mainScreen.bounds;
+-        NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+-        CGFloat x = [ud objectForKey:@"VCamHUDX"] ? [ud doubleForKey:@"VCamHUDX"]
+-                                                   : screen.size.width - 100;
+-        CGFloat y = [ud objectForKey:@"VCamHUDY"] ? [ud doubleForKey:@"VCamHUDY"] : 64;
+-        CGRect frame = CGRectMake(x, y, 88, 115);   // -refresh grows it for mic mode
+-
+         UIWindowScene *s = [self resolveScene:scene];
+         // Right after a respring SpringBoard's window scene may not be connected
+         // yet; a scene-less window is invisible on modern iOS. Retry for a while
+@@ -347,14 +597,16 @@
+         }
+         if (s) {
+             _window = [[VCamHUDWindow alloc] initWithWindowScene:s];
+-            _window.frame = frame;
++            _window.frame = s.coordinateSpace.bounds;
+         } else {
+-            _window = [[VCamHUDWindow alloc] initWithFrame:frame];
++            _window = [[VCamHUDWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+         }
++        _window.windowLevel = UIWindowLevelAlert + 1000;
++        _window.backgroundColor = UIColor.clearColor;
++        _window.opaque = NO;
+         _window.rootViewController = [[VCamHUDViewController alloc] init];
+-        _window.hidden = NO;
+-
+-        VCamLogI("VCamHUD: window created at (%.0f, %.0f)", x, y);
++
++        VCamLogI("VCamHUD: Framing bubble created");
+         [self applyVisibility];
+     } @catch (NSException *ex) {
+         VCamLogE("VCamHUD: present threw %{public}@", ex.reason);
+@@ -383,9 +635,13 @@
+     VCamSharedState st;
+     vcam_shm_read(&st);
+     BOOL shouldShow = st.hudEnabled && !_suppressed;
+-    _window.hidden = !shouldShow;
++    VCamHUDViewController *controller = (VCamHUDViewController *)_window.rootViewController;
+     if (shouldShow) {
+-        [(VCamHUDViewController *)_window.rootViewController refresh];
++        _window.hidden = NO;
++        [controller refresh];
++    } else {
++        [controller collapse];
++        _window.hidden = YES;
+     }
+ }
+ 
+--- a/Shared/VCamHUDBridge.m
++++ b/Shared/VCamHUDBridge.m
+@@ -45,13 +45,10 @@
+         case VCamHUDAvailabilityAvailable:
+             return nil;
+         case VCamHUDAvailabilityUnavailable:
+-            return @"The SpringBoard HUD isn't responding, so every control is "
+-                    "being driven from this app instead. Nothing is lost — the "
+-                    "camera override works exactly the same. Use the override "
+-                    "below if you believe the HUD is actually installed.";
++            return @"Bong bóng chưa phản hồi. Có thể dùng các nút trong ứng dụng để điều chỉnh Vincent Cam hoặc thử bật lại bong bóng.";
+         case VCamHUDAvailabilityUnknown:
+         default:
+-            return @"Checking whether the SpringBoard HUD is available…";
++            return @"Đang kiểm tra bong bóng trên màn hình chính…";
+     }
+ }
+ 
+--- a/Shared/VCamTypes.h
++++ b/Shared/VCamTypes.h
+@@ -21,6 +21,9 @@
+ #define kVCamNotifyToggleHUD      "com.yiffysec.wambamvcam/toggle-hud"
+ #define kVCamNotifyHUDPing        "com.yiffysec.wambamvcam/hud-ping"
+ #define kVCamNotifyHUDPong        "com.yiffysec.wambamvcam/hud-pong"
++#define kVCamChoosePhotoURL       "wambamvcam://choose-photo"
++#define kVCamPhotoReturnPrefix   "com.yiffysec.wambamvcam/photo-return."
++#define kVCamCompanionBundleID   "com.yiffysec.wambamvcam.app"
+ #define kVCamNotifyClientChanged  "com.yiffysec.wambamvcam/client-changed"
+ 
+ // ── OS version helpers ─────────────────────────────────────────────────────
+--- a/VCamSpringBoard/VCamSpringBoard.x
++++ b/VCamSpringBoard/VCamSpringBoard.x
+@@ -1,10 +1,7 @@
+-// VCamSpringBoard.x -- Floating HUD overlay on the home and lock screens
++// VCamSpringBoard.x -- Floating Framing bubble on the Home Screen
+ //
+-// The HUD here floats over SpringBoard itself. Floating over a foreground APP is
+-// the in-app overlay's job (VCamClient), because a SpringBoard window is
+-// composited beneath an app's own scene on modern iOS. The pill, its controls
+-// and all of its behaviour live in the shared VCamFloatingHUD; this file is just
+-// the SpringBoard-side lifecycle around it.
++// VCamFloatingHUD owns the bubble and its controls. This file handles the
++// SpringBoard lifecycle and keeps the bubble off the lock screen and switcher.
+ //
+ // The HUD is strictly optional. If this dylib never loads -- some roothide setups
+ // do not inject into SpringBoard, the user removed the component, or the window
+--- a/VCamApp/AppDelegate.m
++++ b/VCamApp/AppDelegate.m
+@@ -5,7 +5,10 @@
+ #import "../Shared/VCamPaths.h"
+ #import "VCamMainViewController.h"
+ 
+-@implementation AppDelegate
++@implementation AppDelegate {
++    BOOL _photoPickerRequested;
++    NSString *_photoReturnToken;
++}
+ 
+ - (BOOL)application:(UIApplication *)application
+     didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
+@@ -37,4 +40,43 @@
+     return YES;
+ }
+ 
++- (BOOL)application:(UIApplication *)application
++             openURL:(NSURL *)url
++             options:(NSDictionary<UIApplicationOpenURLOptionsKey, id> *)options {
++    NSURLComponents *route = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
++    NSArray<NSURLQueryItem *> *items = route.queryItems;
++    route.queryItems = nil;
++    if (![route.string isEqualToString:@kVCamChoosePhotoURL] || items.count > 1) return NO;
++    NSString *token = nil;
++    if (items.count) {
++        NSURLQueryItem *item = items.firstObject;
++        if (![item.name isEqualToString:@"return"] || !item.value.length) return NO;
++        NSUUID *identifier = [[NSUUID alloc] initWithUUIDString:item.value];
++        if (!identifier) return NO;
++        token = identifier.UUIDString;
++    }
++    _photoReturnToken = token;
++    _photoPickerRequested = YES;
++    if (application.applicationState == UIApplicationStateActive) [self openRequestedPhotoPicker];
++    return YES;
++}
++
++- (void)applicationDidBecomeActive:(UIApplication *)application {
++    [self openRequestedPhotoPicker];
++}
++
++- (void)openRequestedPhotoPicker {
++    if (!_photoPickerRequested) return;
++    _photoPickerRequested = NO;
++    NSString *token = _photoReturnToken;
++    _photoReturnToken = nil;
++    dispatch_async(dispatch_get_main_queue(), ^{
++        UINavigationController *navigation = (UINavigationController *)self.window.rootViewController;
++        if (navigation.presentedViewController) return;
++        VCamMainViewController *main = (VCamMainViewController *)navigation.viewControllers.firstObject;
++        [navigation popToRootViewControllerAnimated:NO];
++        if (main.view.window) [main presentPhotoPickerWithReturnToken:token];
++    });
++}
++
+ @end
+--- a/VCamApp/Resources/Info.plist
++++ b/VCamApp/Resources/Info.plist
+@@ -4,17 +4,34 @@
+ <plist version="1.0">
+ <dict>
+     <key>CFBundleDevelopmentRegion</key>
+-    <string>en</string>
++    <string>vi</string>
+     <key>CFBundleDisplayName</key>
+-    <string>Wam Bam VCam</string>
++    <string>Vincent Cam</string>
++    <key>CFBundleIcons</key>
++    <dict>
++        <key>CFBundlePrimaryIcon</key>
++        <dict>
++            <key>CFBundleIconFiles</key>
++            <array><string>VincentAppIcon</string></array>
++        </dict>
++    </dict>
+     <key>CFBundleExecutable</key>
+     <string>WamBamVCam</string>
+     <key>CFBundleIdentifier</key>
+     <string>com.yiffysec.wambamvcam.app</string>
++    <key>CFBundleURLTypes</key>
++    <array>
++        <dict>
++            <key>CFBundleURLName</key>
++            <string>com.yiffysec.wambamvcam.app.choose-photo</string>
++            <key>CFBundleURLSchemes</key>
++            <array><string>wambamvcam</string></array>
++        </dict>
++    </array>
+     <key>CFBundleInfoDictionaryVersion</key>
+     <string>6.0</string>
+     <key>CFBundleName</key>
+-    <string>WamBamVCam</string>
++    <string>Vincent Cam</string>
+     <key>CFBundlePackageType</key>
+     <string>APPL</string>
+     <key>CFBundleShortVersionString</key>
+@@ -43,10 +60,10 @@
+     <string>Automatic</string>
+ 
+     <key>NSPhotoLibraryUsageDescription</key>
+-    <string>Wam Bam VCam needs access to your photo library so you can pick the video or image the virtual camera will broadcast.</string>
++    <string>Cho phép Vincent Cam truy cập thư viện ảnh để chọn ảnh hoặc video cho camera ảo.</string>
+     <key>NSCameraUsageDescription</key>
+-    <string>Wam Bam VCam uses the camera to preview what apps will receive.</string>
++    <string>Cho phép Vincent Cam dùng camera để xem trước hình ảnh.</string>
+     <key>NSMicrophoneUsageDescription</key>
+-    <string>Wam Bam VCam uses the microphone to preview audio pass-through.</string>
++    <string>Cho phép Vincent Cam dùng micro để kiểm tra âm thanh.</string>
+ </dict>
+ </plist>
+--- a/VCamApp/VCamMainViewController.h
++++ b/VCamApp/VCamMainViewController.h
+@@ -8,4 +8,5 @@
+ /// or unresponsive every capability remains reachable here, and a banner plus
+ /// a manual override toggle explain the situation.
+ @interface VCamMainViewController : UITableViewController
++- (void)presentPhotoPickerWithReturnToken:(nullable NSString *)token;
+ @end
+--- a/VCamApp/VCamMainViewController.m
++++ b/VCamApp/VCamMainViewController.m
+@@ -12,6 +12,7 @@
+ #import <PhotosUI/PhotosUI.h>
+ #import <AVFoundation/AVFoundation.h>
+ #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
++#import <objc/message.h>
+ 
+ #include <spawn.h>
+ #include <unistd.h>
+@@ -169,6 +170,8 @@
+                                        UIDocumentPickerDelegate>
+ @property (nonatomic, copy) NSArray<VCamSection *> *sections;
+ @property (nonatomic, assign) BOOL pickingAudio;
++@property (nonatomic, weak) PHPickerViewController *hudPhotoPicker;
++@property (nonatomic, copy, nullable) NSString *photoReturnToken;
+ @property (nonatomic, assign) BOOL importInFlight;   // Media row shows "Importing…"
+ @property (nonatomic, strong) UIView *bannerView;
+ @property (nonatomic, strong) UILabel *bannerLabel;
+@@ -188,7 +191,7 @@
+ - (void)viewDidLoad {
+     [super viewDidLoad];
+ 
+-    self.title = @"Wam Bam VCam";
++    self.title = @"Vincent Cam";
+     self.navigationController.navigationBar.prefersLargeTitles = YES;
+ 
+     [[VCamConfig shared] load];
+@@ -288,12 +291,10 @@
+ 
+     // ---- Master -------------------------------------------------------
+     [s addObject:[VCamSection
+-        header:@"Virtual Camera"
+-        footer:@"When enabled, every camera frame handed to apps is replaced with "
+-                "your media. Pause to let the real camera through without losing "
+-                "your settings."
++        header:@"Camera ảo"
++        footer:@"Khi bật, Vincent Cam dùng ảnh hoặc video anh đã chọn làm nguồn camera. Tạm dừng để dùng camera thật và giữ các cài đặt hiện tại."
+           rows:@[
+-        [VCamRow switchRow:@"Enable VCam"
++        [VCamRow switchRow:@"Bật Vincent Cam"
+                   subtitle:nil
+                        get:^BOOL { return cfg.enabled; }
+                        set:^(BOOL v) {
+@@ -301,14 +302,14 @@
+                            if (v) cfg.paused = NO;
+                            [weakSelf rebuildSections];
+                        }],
+-        [VCamRow switchRow:@"Pause (pass through real camera)"
++        [VCamRow switchRow:@"Tạm dừng (dùng camera thật)"
+                   subtitle:nil
+                        get:^BOOL { return cfg.paused; }
+                        set:^(BOOL v) { cfg.paused = v; [weakSelf rebuildSections]; }],
+-        [VCamRow valueRow:@"Status" value:^NSString * {
+-            if (!cfg.enabled)             return @"Off";
+-            if (cfg.paused)               return @"Paused";
+-            if (cfg.sourceType == VCamSourceNone) return @"No media selected";
++        [VCamRow valueRow:@"Trạng thái" value:^NSString * {
++            if (!cfg.enabled)             return @"Tắt";
++            if (cfg.paused)               return @"Đang tạm dừng";
++            if (cfg.sourceType == VCamSourceNone) return @"Chưa chọn ảnh hoặc video";
+ 
+             // "Active" is a claim about the daemon, so check the daemon rather
+             // than our own config. Frames flowing with none replaced is the one
+@@ -320,20 +321,20 @@
+                                  atomic_load(&d.framesDriven);
+             uint32_t pid       = atomic_load(&d.daemonPid);
+ 
+-            if (pid == 0)                 return @"Daemon not injected";
+-            if (seen > 0 && delivered == 0) return @"Not substituting";
+-            if (delivered > 0)            return @"Active";
+-            return @"Waiting for camera";
++            if (pid == 0)                 return @"Dịch vụ camera chưa nạp tweak";
++            if (seen > 0 && delivered == 0) return @"Chưa thay khung hình";
++            if (delivered > 0)            return @"Đang hoạt động";
++            return @"Đang chờ camera";
+         }],
+-        [VCamRow disclosureRow:@"Diagnostics"
++        [VCamRow disclosureRow:@"Chẩn đoán"
+                          value:^NSString * {
+             VCamDiagnostics d;
+             vcam_diag_read(&d);
+             uint32_t tier = atomic_load(&d.activeTier);
+-            if (atomic_load(&d.daemonPid) == 0) return @"No daemon";
++            if (atomic_load(&d.daemonPid) == 0) return @"Chưa có dịch vụ camera";
+             return tier == VCamTierSinkHooks
+                      ? nil
+-                     : [NSString stringWithFormat:@"tier %u", tier];
++                     : [NSString stringWithFormat:@"Tầng %u", tier];
+         }
+                         action:^{
+             [weakSelf.navigationController
+@@ -344,84 +345,74 @@
+ 
+     // ---- Media --------------------------------------------------------
+     NSString *mediaFooter =
+-        @"Videos loop seamlessly at 30 fps. Photos are delivered as a still frame. "
+-         "Media is copied into the tweak's own directory, so deleting it from Photos "
+-         "afterwards is fine.";
+-
+-    [s addObject:[VCamSection header:@"Media Source" footer:mediaFooter rows:@[
+-        [VCamRow disclosureRow:@"Choose Video or Photo"
++        @"Video lặp ở 30 khung hình/giây. Ảnh hiển thị dưới dạng khung hình tĩnh. Tệp được sao chép vào thư mục của Vincent Cam sau khi nhập.";
++
++    [s addObject:[VCamSection header:@"Nguồn ảnh và video" footer:mediaFooter rows:@[
++        [VCamRow disclosureRow:@"Chọn ảnh hoặc video"
+                          value:^NSString * {
+-            if (weakSelf.importInFlight) return @"Importing…";
++            if (weakSelf.importInFlight) return @"Đang nhập…";
+             NSString *p = cfg.sourcePath;
+-            if (!p.length) return @"None";
++            if (!p.length) return @"Không";
+             return p.lastPathComponent;
+         }
+                         action:^{
+             if (weakSelf.importInFlight) return;   // ignore taps mid-import
+             [weakSelf presentMediaPicker];
+         }],
+-        [VCamRow disclosureRow:@"Import From Files"
++        [VCamRow disclosureRow:@"Nhập từ ứng dụng Tệp"
+                          value:nil
+                         action:^{ [weakSelf presentDocumentPickerForAudio:NO]; }],
+-        [VCamRow valueRow:@"Detected Type" value:^NSString * {
++        [VCamRow valueRow:@"Loại tệp" value:^NSString * {
+             switch (cfg.sourceType) {
+                 case VCamSourceVideo: return @"Video";
+-                case VCamSourcePhoto: return @"Photo";
++                case VCamSourcePhoto: return @"Ảnh";
+                 default:              return @"—";
+             }
+         }],
+-        [VCamRow buttonRow:@"Clear Media"
++        [VCamRow buttonRow:@"Xóa ảnh hoặc video đã chọn"
+                destructive:YES
+                     action:^{ [weakSelf clearMedia]; }],
+     ]]];
+ 
+     // ---- Geometry -----------------------------------------------------
+     [s addObject:[VCamSection
+-        header:@"Framing"
+-        footer:@"Fill crops your media to the camera's aspect ratio so no black bars "
+-                "are ever visible. Fit letterboxes instead. Rotation is applied before "
+-                "fitting, so use 90° or 270° for landscape footage on a portrait camera."
++        header:@"Căn khung"
++        footer:@"Lấp đầy sẽ cắt ảnh hoặc video vừa tỷ lệ camera. Vừa khung giữ nguyên tỷ lệ và có thể thêm viền đen. Nguồn được xoay trước khi căn khung."
+           rows:@[
+-        [VCamRow segmentRow:@"Fit Mode"
+-                     titles:@[@"Fill", @"Fit", @"Stretch"]
++        [VCamRow segmentRow:@"Kiểu căn khung"
++                     titles:@[@"Lấp đầy", @"Vừa khung", @"Kéo dãn"]
+                      values:@[@(VCamFitFill), @(VCamFitFit), @(VCamFitStretch)]
+                         get:^NSInteger { return cfg.fitMode; }
+                         set:^(NSInteger v) { cfg.fitMode = (VCamFitMode)v; }],
+-        [VCamRow segmentRow:@"Rotation"
++        [VCamRow segmentRow:@"Xoay"
+                      titles:@[@"0°", @"90°", @"180°", @"270°"]
+                      values:@[@0, @90, @180, @270]
+                         get:^NSInteger { return cfg.rotation; }
+                         set:^(NSInteger v) { cfg.rotation = (VCamRotation)v; }],
+-        [VCamRow switchRow:@"Mirror Horizontally"
+-                  subtitle:@"Match the front camera's mirrored preview"
++        [VCamRow switchRow:@"Lật ngang"
++                  subtitle:@"Khớp với hình xem trước của camera trước"
+                        get:^BOOL { return cfg.mirrorH; }
+                        set:^(BOOL v) { cfg.mirrorH = v; }],
+-        [VCamRow switchRow:@"Mirror Vertically"
++        [VCamRow switchRow:@"Lật dọc"
+                   subtitle:nil
+                        get:^BOOL { return cfg.mirrorV; }
+                        set:^(BOOL v) { cfg.mirrorV = v; }],
+-        [VCamRow sliderRow:@"Zoom"
++        [VCamRow sliderRow:@"Thu phóng"
+                        min:1.0f max:4.0f
+                        get:^float { return cfg.zoom; }
+                        set:^(float v) { cfg.zoom = v; }],
+-        [VCamRow sliderRow:@"Pan X"
++        [VCamRow sliderRow:@"Dịch ngang"
+                        min:-1.0f max:1.0f
+                        get:^float { return cfg.panX; }
+                        set:^(float v) { cfg.panX = v; }],
+-        [VCamRow sliderRow:@"Pan Y"
++        [VCamRow sliderRow:@"Dịch dọc"
+                        min:-1.0f max:1.0f
+                        get:^float { return cfg.panY; }
+                        set:^(float v) { cfg.panY = v; }],
+-        [VCamRow buttonRow:@"Reset Framing"
++        [VCamRow buttonRow:@"Đặt lại khung"
+                destructive:NO
+                     action:^{
+-                        cfg.rotation = VCamRotation0;
+-                        cfg.mirrorH  = NO;
+-                        cfg.mirrorV  = NO;
+-                        cfg.zoom     = 1.0f;
+-                        cfg.panX     = 0.0f;
+-                        cfg.panY     = 0.0f;
+-                        cfg.fitMode  = VCamFitFill;
++                        [cfg resetFraming];
+                         [weakSelf rebuildSections];
+                     }],
+     ]]];
+@@ -429,27 +420,23 @@
+     // ---- Camera -------------------------------------------------------
+     [s addObject:[VCamSection
+         header:@"Camera"
+-        footer:@"Choose which camera the virtual camera replaces. Some apps (e.g. "
+-                "TikTok) drive the front camera through a fragile effects path — "
+-                "restrict to Back if an app crashes on the front camera. Advanced "
+-                "hooks cover movie recording and microphone audio; turn them off if "
+-                "an app misbehaves and preview replacement will keep working."
++        footer:@"Chọn camera trước, camera sau hoặc cả hai. Tích hợp nâng cao áp dụng cho quay video và âm thanh micro."
+           rows:@[
+-        [VCamRow segmentRow:@"Replace"
+-                     titles:@[@"Both", @"Back", @"Front"]
++        [VCamRow segmentRow:@"Camera áp dụng"
++                     titles:@[@"Cả hai", @"Sau", @"Trước"]
+                      values:@[@(VCamCameraBoth), @(VCamCameraBack), @(VCamCameraFront)]
+                         get:^NSInteger { return cfg.cameraScope; }
+                         set:^(NSInteger v) { cfg.cameraScope = (VCamCameraScope)v; }],
+-        [VCamRow switchRow:@"Advanced hooks"
+-                  subtitle:@"Recording + microphone audio"
++        [VCamRow switchRow:@"Tích hợp nâng cao"
++                  subtitle:@"Quay video và âm thanh micro"
+                        get:^BOOL { return cfg.advancedHooks; }
+                        set:^(BOOL v) { cfg.advancedHooks = v; }],
+     ]]];
+ 
+     // ---- Audio --------------------------------------------------------
+     NSMutableArray<VCamRow *> *audioRows = [NSMutableArray arrayWithObject:
+-        [VCamRow segmentRow:@"Sound"
+-                     titles:@[@"None", @"Video", @"Mic", @"Custom"]
++        [VCamRow segmentRow:@"Chế độ âm thanh"
++                     titles:@[@"Không", @"Video", @"Micro", @"Tệp riêng"]
+                      values:@[@(VCamAudioNone), @(VCamAudioVideo),
+                               @(VCamAudioMicrophone), @(VCamAudioCustom)]
+                         get:^NSInteger { return cfg.audioMode; }
+@@ -462,8 +449,8 @@
+     // mute button.
+     if (cfg.audioMode == VCamAudioMicrophone) {
+         [audioRows addObject:
+-            [VCamRow switchRow:@"Mute microphone"
+-                      subtitle:@"Same as the HUD mute button"
++            [VCamRow switchRow:@"Tắt tiếng micro"
++                      subtitle:@"Đồng bộ với nút tắt tiếng trên bong bóng"
+                            get:^BOOL { return cfg.audioMuted; }
+                            set:^(BOOL v) { cfg.audioMuted = v; }]];
+     }
+@@ -471,10 +458,10 @@
+     // The custom file only matters in Custom mode.
+     if (cfg.audioMode == VCamAudioCustom) {
+         [audioRows addObject:
+-            [VCamRow disclosureRow:@"Custom Audio File"
++            [VCamRow disclosureRow:@"Tệp âm thanh riêng"
+                              value:^NSString * {
+                 NSString *p = cfg.audioPath;
+-                return p.length ? p.lastPathComponent : @"Choose…";
++                return p.length ? p.lastPathComponent : @"Chọn…";
+             }
+                             action:^{ [weakSelf presentDocumentPickerForAudio:YES]; }]];
+     }
+@@ -482,33 +469,30 @@
+     NSString *audioFooter;
+     switch (cfg.audioMode) {
+         case VCamAudioNone:
+-            audioFooter = @"Apps and recordings get silence."; break;
++            audioFooter = @"Ứng dụng và bản ghi sẽ không có âm thanh."; break;
+         case VCamAudioVideo:
+-            audioFooter = @"Apps and recordings get the imported video's own audio "
+-                           "track. A photo source has no audio, so this is silent."; break;
++            audioFooter = @"Ứng dụng và bản ghi phát âm thanh của video đã nhập. Ảnh không có âm thanh."; break;
+         case VCamAudioMicrophone:
+-            audioFooter = @"Apps hear your real surroundings while seeing your media. "
+-                           "Mute here or from the HUD to silence it."; break;
++            audioFooter = @"Ứng dụng lấy âm thanh từ micro. Anh có thể tắt tiếng tại đây hoặc trên bong bóng."; break;
+         case VCamAudioCustom:
+-            audioFooter = @"Apps and recordings get your chosen audio file, looped."; break;
+-    }
+-
+-    [s addObject:[VCamSection header:@"Audio" footer:audioFooter rows:audioRows]];
++            audioFooter = @"Ứng dụng và bản ghi phát lặp tệp âm thanh đã chọn."; break;
++    }
++
++    [s addObject:[VCamSection header:@"Âm thanh" footer:audioFooter rows:audioRows]];
+ 
+     // ---- Targeting ----------------------------------------------------
+     [s addObject:[VCamSection
+-        header:@"App Targeting"
+-        footer:@"System-wide replaces the camera everywhere. Per-app mode leaves the "
+-                "real camera intact except in the apps you pick."
++        header:@"Phạm vi ứng dụng"
++        footer:@"Bật chế độ theo từng ứng dụng để áp dụng Vincent Cam cho các ứng dụng anh chọn."
+           rows:@[
+-        [VCamRow switchRow:@"Per-App Mode"
+-                  subtitle:@"Off = system-wide"
++        [VCamRow switchRow:@"Theo từng ứng dụng"
++                  subtitle:@"Khi tắt, áp dụng toàn hệ thống"
+                        get:^BOOL { return cfg.perAppEnabled; }
+                        set:^(BOOL v) { cfg.perAppEnabled = v; [weakSelf rebuildSections]; }],
+-        [VCamRow disclosureRow:@"Enabled Apps"
++        [VCamRow disclosureRow:@"Ứng dụng đã bật"
+                          value:^NSString * {
+             NSUInteger n = cfg.perAppList.count;
+-            return n ? [NSString stringWithFormat:@"%lu", (unsigned long)n] : @"None";
++            return n ? [NSString stringWithFormat:@"%lu", (unsigned long)n] : @"Không";
+         }
+                         action:^{
+             VCamPerAppViewController *vc = [[VCamPerAppViewController alloc] init];
+@@ -520,36 +504,33 @@
+     NSString *hudFooter;
+     switch (hud.availability) {
+         case VCamHUDAvailabilityAvailable:
+-            hudFooter = @"The SpringBoard HUD is responding. It gives you a draggable "
+-                         "on/off control over every app.";
++            hudFooter = @"Chạm bong bóng trên màn hình chính để mở bảng căn khung. Kéo để đổi vị trí hoặc nhấn giữ để ẩn bong bóng.";
+             break;
+         case VCamHUDAvailabilityUnavailable:
+-            hudFooter = @"The HUD did not answer, so this app is driving everything. "
+-                         "You can still force the toggle below — detection can be "
+-                         "wrong on unusual jailbreak setups, and flipping it does no harm.";
++            hudFooter = @"Bong bóng chưa phản hồi. Anh vẫn có thể điều chỉnh trong ứng dụng hoặc bật lại bong bóng ở bên dưới.";
+             break;
+         default:
+-            hudFooter = @"Checking for the SpringBoard HUD…";
++            hudFooter = @"Đang kiểm tra bong bóng trên màn hình chính…";
+             break;
+     }
+ 
+-    [s addObject:[VCamSection header:@"SpringBoard HUD" footer:hudFooter rows:@[
+-        [VCamRow valueRow:@"Availability" value:^NSString * {
++    [s addObject:[VCamSection header:@"Bong bóng trên màn hình chính" footer:hudFooter rows:@[
++        [VCamRow valueRow:@"Trạng thái bong bóng" value:^NSString * {
+             switch ([VCamHUDBridge shared].availability) {
+-                case VCamHUDAvailabilityAvailable:   return @"Responding";
+-                case VCamHUDAvailabilityUnavailable: return @"Not responding";
+-                default:                             return @"Checking…";
++                case VCamHUDAvailabilityAvailable:   return @"Đang phản hồi";
++                case VCamHUDAvailabilityUnavailable: return @"Không phản hồi";
++                default:                             return @"Đang kiểm tra…";
+             }
+         }],
+-        [VCamRow switchRow:@"Show HUD"
+-                  subtitle:@"Manual override"
++        [VCamRow switchRow:@"Hiện bong bóng căn khung"
++                  subtitle:@"Màn hình chính"
+                        get:^BOOL { return cfg.hudEnabled; }
+                        set:^(BOOL v) {
+             cfg.hudEnabled = v;
+             [[VCamHUDBridge shared] requestHUDVisible:v];
+             [weakSelf rebuildSections];
+         }],
+-        [VCamRow buttonRow:@"Re-check HUD"
++        [VCamRow buttonRow:@"Kiểm tra lại bong bóng"
+                destructive:NO
+                     action:^{ [weakSelf probeHUD]; }],
+     ]]];
+@@ -557,22 +538,20 @@
+     // ---- Safety -------------------------------------------------------
+     BOOL killed = vcam_bootguard_is_killed();
+     [s addObject:[VCamSection
+-        header:@"Safety"
+-        footer:@"If cameracaptured crashes three times in a row the tweak disables "
+-                "itself rather than risk a boot loop. Clear the kill switch here once "
+-                "you have changed whatever caused it."
++        header:@"An toàn"
++        footer:@"Nếu dịch vụ camera gặp sự cố ba lần liên tiếp, Vincent Cam tự tắt để tránh lặp khởi động. Hãy xử lý nguyên nhân trước khi mở khóa an toàn."
+           rows:@[
+-        [VCamRow valueRow:@"Kill Switch" value:^NSString * {
+-            return vcam_bootguard_is_killed() ? @"ENGAGED" : @"Clear";
++        [VCamRow valueRow:@"Khóa an toàn" value:^NSString * {
++            return vcam_bootguard_is_killed() ? @"Đang khóa" : @"Mở khóa";
+         }],
+-        [VCamRow buttonRow:killed ? @"Clear Kill Switch" : @"Engage Kill Switch"
++        [VCamRow buttonRow:killed ? @"Mở khóa an toàn" : @"Bật khóa an toàn"
+                destructive:!killed
+                     action:^{
+             if (vcam_bootguard_is_killed()) vcam_bootguard_clear_killed();
+             else                            vcam_bootguard_set_killed();
+             [weakSelf rebuildSections];
+         }],
+-        [VCamRow buttonRow:@"Restart Camera Daemon"
++        [VCamRow buttonRow:@"Khởi động lại dịch vụ camera"
+                destructive:YES
+                     action:^{ [weakSelf confirmRestartDaemon]; }],
+     ]]];
+@@ -583,11 +562,21 @@
+ 
+ // -- Media import --------------------------------------------------------
+ - (void)presentMediaPicker {
++    [self presentPickerWithFilter:[PHPickerFilter anyFilterMatchingSubfilters:@[
++        PHPickerFilter.videosFilter, PHPickerFilter.imagesFilter
++    ]]];
++}
++
++- (void)presentPhotoPickerWithReturnToken:(NSString *)token {
++    if (self.importInFlight || self.presentedViewController) return;
++    self.photoReturnToken = token;
++    self.hudPhotoPicker = [self presentPickerWithFilter:PHPickerFilter.imagesFilter];
++}
++
++- (PHPickerViewController *)presentPickerWithFilter:(PHPickerFilter *)filter {
+     PHPickerConfiguration *conf = [[PHPickerConfiguration alloc] init];
+     conf.selectionLimit = 1;
+-    conf.filter = [PHPickerFilter anyFilterMatchingSubfilters:@[
+-        PHPickerFilter.videosFilter, PHPickerFilter.imagesFilter
+-    ]];
++    conf.filter = filter;
+     if (@available(iOS 15.0, *)) {
+         conf.preferredAssetRepresentationMode =
+             PHPickerConfigurationAssetRepresentationModeCurrent;
+@@ -597,6 +586,7 @@
+         [[PHPickerViewController alloc] initWithConfiguration:conf];
+     picker.delegate = self;
+     [self presentViewController:picker animated:YES completion:nil];
++    return picker;
+ }
+ 
+ - (void)picker:(PHPickerViewController *)picker
+@@ -609,15 +599,22 @@
+     // removes the race entirely.
+     __weak typeof(self) weakSelf = self;
+     NSArray<PHPickerResult *> *picked = results;
++    BOOL returnToHUD = picker == self.hudPhotoPicker;
++    NSString *returnToken = returnToHUD ? self.photoReturnToken : nil;
++    if (returnToHUD) {
++        self.hudPhotoPicker = nil;
++        self.photoReturnToken = nil;
++    }
+ 
+     [picker dismissViewControllerAnimated:YES completion:^{
+         if (!picked.count) return;
+ 
+         NSItemProvider *ip = picked.firstObject.itemProvider;
+-        BOOL isVideo = [ip hasItemConformingToTypeIdentifier:UTTypeMovie.identifier];
++        BOOL isVideo = !returnToHUD && [ip hasItemConformingToTypeIdentifier:UTTypeMovie.identifier];
+         NSString *typeID = isVideo ? UTTypeMovie.identifier : UTTypeImage.identifier;
+ 
+-        [weakSelf beginImportFromProvider:ip typeID:typeID isVideo:isVideo];
++        [weakSelf beginImportFromProvider:ip typeID:typeID isVideo:isVideo
++                             returnToHUD:returnToHUD returnToken:returnToken];
+     }];
+ }
+ 
+@@ -627,7 +624,9 @@
+ /// so the watchdog and the real result cannot both win.
+ - (void)beginImportFromProvider:(NSItemProvider *)ip
+                          typeID:(NSString *)typeID
+-                        isVideo:(BOOL)isVideo {
++                        isVideo:(BOOL)isVideo
++                    returnToHUD:(BOOL)returnToHUD
++                    returnToken:(NSString *)returnToken {
+     self.importInFlight = YES;
+     [self rebuildSections];   // the Media row now reads "Importing…"
+ 
+@@ -646,7 +645,18 @@
+                 cfg.sourcePath = dest;
+             }
+             [self2 rebuildSections];
+-            if (errText) [self2 showError:errText];
++            if (errText) {
++                [self2 showError:errText];
++            } else if (dest && returnToHUD) {
++                if (returnToken.length) {
++                    NSString *notice = [@kVCamPhotoReturnPrefix stringByAppendingString:returnToken];
++                    if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive) {
++                        vcam_notify_post(notice.UTF8String);
++                    }
++                } else {
++                    [self2 returnToHomeScreen];
++                }
++            }
+         });
+     };
+ 
+@@ -655,21 +665,31 @@
+     // recovers with an explanation instead of hanging.
+     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(90 * NSEC_PER_SEC)),
+                    dispatch_get_main_queue(), ^{
+-        finish(nil, @"Importing timed out. If the item is in iCloud, open Photos "
+-                     "and download it to this device first, then try again.");
++        finish(nil, @"Nhập tệp quá thời gian chờ. Nếu tệp ở iCloud, hãy tải tệp về thiết bị trong ứng dụng Ảnh rồi thử lại.");
+     });
+ 
+     [ip loadFileRepresentationForTypeIdentifier:typeID
+                               completionHandler:^(NSURL *url, NSError *error) {
+         if (!url || error) {
+-            finish(nil, error.localizedDescription ?: @"The picker returned no file.");
++            finish(nil, error.localizedDescription ?: @"Không nhận được tệp đã chọn.");
+             return;
+         }
+         // File work on the background queue the handler already runs on.
+         NSString *dest = [weakSelf importFileAtURL:url asVideo:isVideo audio:NO];
+         finish(dest, dest ? nil
+-                          : @"Could not copy the file into the tweak's directory.");
++                          : @"Không thể sao chép tệp vào thư mục của tweak.");
+     }];
++}
++
++- (void)returnToHomeScreen {
++    UIApplication *app = UIApplication.sharedApplication;
++    if (app.applicationState != UIApplicationStateActive) return;
++
++    // Leave the app after the import completes, revealing the HUD on Home.
++    SEL suspend = NSSelectorFromString(@"suspend");
++    if ([app respondsToSelector:suspend]) {
++        ((void (*)(id, SEL))objc_msgSend)(app, suspend);
++    }
+ }
+ 
+ - (void)presentDocumentPickerForAudio:(BOOL)audio {
+@@ -700,7 +720,7 @@
+ 
+     NSString *dest = [self importFileAtURL:url asVideo:isVideo audio:audio];
+     if (!dest) {
+-        [self showError:@"Could not copy that file."];
++        [self showError:@"Không thể sao chép tệp đã chọn."];
+         return;
+     }
+ 
+@@ -787,16 +807,14 @@
+ // -- Daemon restart ------------------------------------------------------
+ - (void)confirmRestartDaemon {
+     UIAlertController *a = [UIAlertController
+-        alertControllerWithTitle:@"Restart Camera Daemon"
+-                         message:@"Any app currently using the camera will drop its "
+-                                  "session. This is the quickest way to apply a change "
+-                                  "the daemon seems to have missed."
++        alertControllerWithTitle:@"Khởi động lại dịch vụ camera"
++                         message:@"Ứng dụng đang dùng camera sẽ bị ngắt phiên khi dịch vụ khởi động lại."
+                   preferredStyle:UIAlertControllerStyleAlert];
+-    [a addAction:[UIAlertAction actionWithTitle:@"Cancel"
++    [a addAction:[UIAlertAction actionWithTitle:@"Hủy"
+                                           style:UIAlertActionStyleCancel
+                                         handler:nil]];
+     __weak typeof(self) weakSelf = self;
+-    [a addAction:[UIAlertAction actionWithTitle:@"Restart"
++    [a addAction:[UIAlertAction actionWithTitle:@"Khởi động lại"
+                                           style:UIAlertActionStyleDestructive
+                                         handler:^(UIAlertAction *x) {
+         // Killing the daemon makes launchd respawn it, which re-runs injection.
+@@ -810,10 +828,8 @@
+         BOOL killedCaptured = [weakSelf spawnKillall:"cameracaptured"];
+         BOOL killedMediaserverd = [weakSelf spawnKillall:"mediaserverd"];
+         if (!killedCaptured && !killedMediaserverd) {
+-            [weakSelf alert:@"Could Not Restart"
+-                    message:@"The daemon could not be signalled from here. "
+-                             "Toggling VCam off and on, or a respring, has the "
+-                             "same effect."];
++            [weakSelf alert:@"Không thể khởi động lại"
++                    message:@"Không gửi được yêu cầu khởi động lại. Thử tắt rồi bật Vincent Cam, hoặc tải lại SpringBoard."];
+         }
+     }]];
+     [self presentViewController:a animated:YES completion:nil];
+@@ -861,7 +877,7 @@
+ }
+ 
+ - (void)showError:(NSString *)message {
+-    [self alert:@"Import Failed" message:message];
++    [self alert:@"Không thể nhập tệp" message:message];
+ }
+ 
+ - (void)alert:(NSString *)title message:(NSString *)message {
+--- a/VCamApp/VCamPerAppViewController.m
++++ b/VCamApp/VCamPerAppViewController.m
+@@ -150,10 +150,10 @@
+ 
+ - (void)viewDidLoad {
+     [super viewDidLoad];
+-    self.title = @"Enabled Apps";
++    self.title = @"Ứng dụng đã bật";
+ 
+     self.searchBar = [[UISearchBar alloc] init];
+-    self.searchBar.placeholder = @"Search apps";
++    self.searchBar.placeholder = @"Tìm ứng dụng";
+     self.searchBar.delegate = self;
+     self.searchBar.searchBarStyle = UISearchBarStyleMinimal;
+     [self.searchBar sizeToFit];
+@@ -201,9 +201,9 @@
+ }
+ 
+ - (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)s {
+-    if (!self.allApps) return @"Loading installed apps…";
++    if (!self.allApps) return @"Đang tải ứng dụng đã cài…";
+     return [NSString stringWithFormat:
+-            @"%lu apps found. Toggles here only take effect while Per-App Mode is on.",
++            @"Tìm thấy %lu ứng dụng. Các công tắc chỉ có hiệu lực khi bật chế độ theo từng ứng dụng.",
+             (unsigned long)self.allApps.count];
+ }
+ 
+--- a/VCamApp/VCamDiagnosticsViewController.m
++++ b/VCamApp/VCamDiagnosticsViewController.m
+@@ -74,9 +74,9 @@
+ 
+ - (void)viewDidLoad {
+     [super viewDidLoad];
+-    self.title = @"Diagnostics";
++    self.title = @"Chẩn đoán";
+     self.navigationItem.rightBarButtonItem =
+-        [[UIBarButtonItem alloc] initWithTitle:@"Copy"
++        [[UIBarButtonItem alloc] initWithTitle:@"Sao chép"
+                                          style:UIBarButtonItemStylePlain
+                                         target:self
+                                         action:@selector(copyReport)];
+@@ -145,65 +145,54 @@
+     UIColor  *loadColor;
+     NSString *daemonFooter;
+     if (daemonAlive) {
+-        loadState = @"Yes"; loadColor = UIColor.systemGreenColor;
++        loadState = @"Có"; loadColor = UIColor.systemGreenColor;
+         daemonFooter = nil;
+     } else if (crumb) {
+         // The dylib definitely loaded -- it wrote this. It just did not finish.
+-        loadState = [NSString stringWithFormat:@"Loaded, stalled at “%@”",
++        loadState = [NSString stringWithFormat:@"Đã nạp, bị kẹt ở bước “%@”",
+                      crumbStep ?: @"?"];
+         loadColor = UIColor.systemOrangeColor;
+         if ([crumbStep isEqualToString:@"shm-failed"]) {
+-            daemonFooter = @"The dylib injected into the camera daemon but could "
+-                            "not open its shared memory — a sandbox or permissions "
+-                            "problem on the shared file, not an injection failure. "
+-                            "This is the case the jailbreak-root path change is "
+-                            "meant to fix; if you still see it, the daemon cannot "
+-                            "reach the file at all.";
++            daemonFooter = @"Thư viện đã nạp vào dịch vụ camera nhưng không mở được bộ nhớ dùng chung. Hãy kiểm tra quyền truy cập tệp bộ nhớ dùng chung.";
+         } else if ([crumbStep isEqualToString:@"killswitch"]) {
+-            daemonFooter = @"The dylib loaded but the boot-loop kill switch is "
+-                            "engaged. Clear it under Safety on the main screen.";
++            daemonFooter = @"Thư viện đã nạp và khóa an toàn đang bật. Có thể mở khóa trong mục An toàn sau khi xử lý nguyên nhân.";
+         } else {
+-            daemonFooter = @"The dylib injected and started but did not reach the "
+-                            "running state. The step above is how far it got.";
++            daemonFooter = @"Thư viện đã nạp nhưng chưa chạy xong. Xem bước đã thực hiện ở trên.";
+         }
+     } else {
+-        loadState = @"No"; loadColor = UIColor.systemRedColor;
+-        daemonFooter = @"No sign the dylib ever loaded into cameracaptured — no "
+-                        "live report and no startup breadcrumb. The camera daemon "
+-                        "respawns when a camera app opens; if this stays “No” "
+-                        "after opening Camera, injection into the daemon is not "
+-                        "happening. A userspace reboot after install is the usual fix.";
++        loadState = @"Không"; loadColor = UIColor.systemRedColor;
++        daemonFooter = @"Chưa thấy thư viện phản hồi từ dịch vụ camera. Mở ứng dụng Camera và kiểm tra lại. Nếu vừa cài tweak, hãy khởi động lại không gian người dùng.";
+     }
+ 
+     NSMutableArray<VCamDiagRow *> *daemonRows = [NSMutableArray arrayWithObject:
+-        [VCamDiagRow label:@"Dylib loaded"
++        [VCamDiagRow label:@"Thư viện đã nạp"
+                      value:loadState
+                       note:(crumb && !daemonAlive && crumbProc)
+-                             ? [NSString stringWithFormat:@"in %@, %.0fs ago",
++                             ? [NSString stringWithFormat:@"trong %@, %.0f giây trước",
+                                  crumbProc, crumbAge]
+                              : nil
+                      color:loadColor]];
+ 
+     [daemonRows addObjectsFromArray:@[
+-        [VCamDiagRow label:@"Reporting live"
+-                     value:daemonAlive ? @"Yes" : @"No"
++        [VCamDiagRow label:@"Đang báo trạng thái"
++                     value:daemonAlive ? @"Có" : @"Không"
+                       note:nil
+                      color:daemonAlive ? UIColor.systemGreenColor : nil],
+-        [VCamDiagRow label:@"Process" value:pid ? [NSString stringWithFormat:@"%u", pid]
++        [VCamDiagRow label:@"Tiến trình" value:pid ? [NSString stringWithFormat:@"%u", pid]
+                                                 : @"—"],
+         [VCamDiagRow label:@"iOS"
+                      value:iosVer ? [NSString stringWithFormat:@"%u.%u",
+                                       iosVer >> 16, iosVer & 0xFFFF]
+                                   : @"—"],
+-        [VCamDiagRow label:@"Delivery tier"
++        [VCamDiagRow label:@"Tầng cấp khung hình"
+                      value:[NSString stringWithFormat:@"%u — %s",
+                              tier, vcam_diag_tier_name(tier)]
+                       note:tier == VCamTierSinkHooks
+                              ? nil
+-                             : @"Escalated from the preferred route"
++                             : @"Đã chuyển khỏi đường truyền ưu tiên"
+                      color:tier == VCamTierSinkHooks ? nil
+                                                      : UIColor.systemOrangeColor],
+-        [VCamDiagRow label:@"Last error"
++        [VCamDiagRow label:@"Lỗi gần nhất"
+                      value:[NSString stringWithFormat:@"%s",
+                              vcam_diag_error_name(lastErr)]
+                       note:nil
+@@ -211,7 +200,7 @@
+                                                         : UIColor.systemRedColor],
+     ]];
+ 
+-    [out addObject:[VCamDiagSection header:@"Camera Daemon"
++    [out addObject:[VCamDiagSection header:@"Dịch vụ camera"
+                                     footer:daemonFooter
+                                       rows:daemonRows]];
+ 
+@@ -224,39 +213,29 @@
+     BOOL substituting  = delivered > 0;
+     NSString *framesFooter;
+     if (!st.enabled) {
+-        framesFooter = @"VCam is off, so no substitution is expected.";
++        framesFooter = @"Vincent Cam đang tắt.";
+     } else if (st.paused) {
+-        framesFooter = @"VCam is paused, so the real camera is passing through.";
++        framesFooter = @"Vincent Cam đang tạm dừng và sử dụng camera thật.";
+     } else if (seen == 0) {
+-        framesFooter = @"No camera frames have been seen at all. Open a camera "
+-                        "app while this screen is visible and the counters "
+-                        "should start moving.";
++        framesFooter = @"Chưa nhận được khung hình. Mở ứng dụng Camera rồi xem lại các bộ đếm.";
+     } else if (!substituting && declinedCount > 0) {
+-        framesFooter = @"This app asked the camera for a pixel format we do not "
+-                        "synthesise (often 10-bit HDR or a depth format), so its "
+-                        "frames are passed through untouched rather than faked — "
+-                        "which is why it shows the real camera here instead of "
+-                        "crashing. Declined counts those frames.";
++        framesFooter = @"Ứng dụng yêu cầu định dạng điểm ảnh mà Vincent Cam chưa hỗ trợ, chẳng hạn HDR 10 bit hoặc dữ liệu độ sâu. Các khung hình đó được tính ở mục Đã bỏ qua.";
+     } else if (!substituting) {
+-        framesFooter = @"Frames are flowing but none are ours and none were "
+-                        "declined — a genuine interception miss. Check which "
+-                        "hooks installed below.";
++        framesFooter = @"Đã có khung hình đi qua nhưng chưa ghi nhận lượt thay thế hay bỏ qua. Xem các điểm tích hợp ở bên dưới.";
+     } else {
+-        framesFooter = @"Replaced counts substitutions at a sink. Driven counts "
+-                        "frames pushed by our own timer when the graph stalled. "
+-                        "Declined counts frames passed through on purpose.";
+-    }
+-
+-    [out addObject:[VCamDiagSection header:@"Frames" footer:framesFooter rows:@[
+-        [VCamDiagRow label:@"Seen"     value:[self formatCount:seen]],
+-        [VCamDiagRow label:@"Replaced"
++        framesFooter = @"Đã thay là số khung hình được thay thế. Đã đẩy là số khung do bộ hẹn giờ cấp khi luồng bị treo. Đã bỏ qua là số khung hình được giữ nguyên.";
++    }
++
++    [out addObject:[VCamDiagSection header:@"Khung hình" footer:framesFooter rows:@[
++        [VCamDiagRow label:@"Đã nhận"     value:[self formatCount:seen]],
++        [VCamDiagRow label:@"Đã thay"
+                      value:[self formatCount:replaced]
+                       note:nil
+                      color:substituting ? UIColor.systemGreenColor
+                                         : (seen && st.enabled && !st.paused && !declinedCount
+                                             ? UIColor.systemRedColor : nil)],
+-        [VCamDiagRow label:@"Driven"   value:[self formatCount:driven]],
+-        [VCamDiagRow label:@"Declined"
++        [VCamDiagRow label:@"Đã đẩy"   value:[self formatCount:driven]],
++        [VCamDiagRow label:@"Đã bỏ qua"
+                      value:[self formatCount:declinedCount]
+                       note:nil
+                      color:declinedCount ? UIColor.systemOrangeColor : nil],
+@@ -274,9 +253,9 @@
+ 
+         NSString *state;
+         UIColor  *color;
+-        if (isInstalled)        { state = @"Installed"; color = UIColor.systemGreenColor; }
+-        else if (wasAttempted)  { state = @"Failed";    color = UIColor.systemOrangeColor; }
+-        else                    { state = @"Absent";    color = UIColor.secondaryLabelColor; }
++        if (isInstalled)        { state = @"Đã gắn"; color = UIColor.systemGreenColor; }
++        else if (wasAttempted)  { state = @"Lỗi";    color = UIColor.systemOrangeColor; }
++        else                    { state = @"Không có";    color = UIColor.secondaryLabelColor; }
+ 
+         [hookRows addObject:[VCamDiagRow label:@(kHooks[i].name)
+                                          value:state
+@@ -287,16 +266,13 @@
+     // "4 of 6" is more useful than "4": the denominator is how many of these
+     // classes exist on this iOS release at all.
+     [out addObject:[VCamDiagSection
+-        header:[NSString stringWithFormat:@"Hooks — %d of %d installed",
++        header:[NSString stringWithFormat:@"Điểm tích hợp — đã gắn %d/%d",
+                  installedCount, attemptedCount]
+-        footer:@"\"Absent\" means the class does not exist on this iOS release, "
+-                "which is expected for some of these. \"Failed\" means it exists "
+-                "but its signature did not match what we know how to call — "
+-                "that one is worth reporting."
++        footer:@"Không có: lớp tương ứng không hiện diện trên bản iOS này. Lỗi: lớp có mặt nhưng chữ ký phương thức không khớp."
+           rows:hookRows]];
+ 
+     // ---- Rendering ---------------------------------------------------
+-    NSString *declinedStr = @"None";
++    NSString *declinedStr = @"Không";
+     if (declined) {
+         char fourcc[5] = {
+             (char)((declined >> 24) & 0xFF), (char)((declined >> 16) & 0xFF),
+@@ -309,15 +285,13 @@
+     }
+ 
+     [out addObject:[VCamDiagSection
+-        header:@"Rendering"
+-        footer:@"Each output shape a client asks for is rendered once per source "
+-                "frame and cached, so cache hits should far outnumber renders. A "
+-                "declined format is one we cannot produce — report it."
++        header:@"Dựng khung hình"
++        footer:@"Mỗi kích thước đầu ra được dựng một lần cho mỗi khung nguồn và lưu vào bộ đệm. Định dạng bị bỏ qua là định dạng Vincent Cam chưa hỗ trợ."
+           rows:@[
+-        [VCamDiagRow label:@"Pooled shapes" value:[NSString stringWithFormat:@"%u", variants]],
+-        [VCamDiagRow label:@"Renders"       value:[self formatCount:renders]],
+-        [VCamDiagRow label:@"Cache hits"    value:[self formatCount:cacheHits]],
+-        [VCamDiagRow label:@"Declined format"
++        [VCamDiagRow label:@"Kích thước trong bộ đệm" value:[NSString stringWithFormat:@"%u", variants]],
++        [VCamDiagRow label:@"Lượt dựng"       value:[self formatCount:renders]],
++        [VCamDiagRow label:@"Lượt dùng bộ đệm"    value:[self formatCount:cacheHits]],
++        [VCamDiagRow label:@"Định dạng bị bỏ qua"
+                      value:declinedStr
+                       note:nil
+                      color:declined ? UIColor.systemOrangeColor : nil],
+@@ -327,20 +301,19 @@
+     // Read back from shared memory rather than the plist, so this confirms what
+     // the daemon is actually seeing rather than what the app believes.
+     [out addObject:[VCamDiagSection
+-        header:@"Daemon's View Of Settings"
+-        footer:@"Read back out of shared memory, so this is what the daemon sees "
+-                "rather than what this app thinks it set."
++        header:@"Cài đặt dịch vụ camera đang nhận"
++        footer:@"Các giá trị đọc trực tiếp từ bộ nhớ dùng chung của dịch vụ camera."
+           rows:@[
+-        [VCamDiagRow label:@"Enabled"   value:st.enabled ? @"Yes" : @"No"],
+-        [VCamDiagRow label:@"Paused"    value:st.paused  ? @"Yes" : @"No"],
+-        [VCamDiagRow label:@"Source"    value:st.sourceType == VCamSourceVideo ? @"Video"
+-                                            : st.sourceType == VCamSourcePhoto ? @"Photo"
+-                                            : @"None"],
+-        [VCamDiagRow label:@"Per-app"   value:st.perAppEnabled ? @"Yes" : @"No"],
+-        [VCamDiagRow label:@"Client allowed"
+-                     value:st.perAppEnabled ? (st.clientAllowed ? @"Yes" : @"No")
+-                                            : @"n/a (system-wide)"],
+-        [VCamDiagRow label:@"HUD alive" value:st.hudAlive ? @"Yes" : @"No"],
++        [VCamDiagRow label:@"Đã bật"   value:st.enabled ? @"Có" : @"Không"],
++        [VCamDiagRow label:@"Đang tạm dừng"    value:st.paused  ? @"Có" : @"Không"],
++        [VCamDiagRow label:@"Nguồn"    value:st.sourceType == VCamSourceVideo ? @"Video"
++                                            : st.sourceType == VCamSourcePhoto ? @"Ảnh"
++                                            : @"Không"],
++        [VCamDiagRow label:@"Theo ứng dụng"   value:st.perAppEnabled ? @"Có" : @"Không"],
++        [VCamDiagRow label:@"Ứng dụng được phép"
++                     value:st.perAppEnabled ? (st.clientAllowed ? @"Có" : @"Không")
++                                            : @"Không áp dụng (toàn hệ thống)"],
++        [VCamDiagRow label:@"Bong bóng đang phản hồi" value:st.hudAlive ? @"Có" : @"Không"],
+     ]]];
+ 
+     // ---- Capture graph ----------------------------------------------
+@@ -372,16 +345,13 @@
+                              color:nodeRenders ? nil : UIColor.secondaryLabelColor]];
+         }
+         if (graphRows.count == 0) {
+-            [graphRows addObject:[VCamDiagRow label:@"No recording-related nodes"
++            [graphRows addObject:[VCamDiagRow label:@"Không có nút xử lý liên quan đến quay video"
+                                              value:@""]];
+         }
+         [out addObject:[VCamDiagSection
+-            header:[NSString stringWithFormat:@"Capture Graph — %lu nodes",
++            header:[NSString stringWithFormat:@"Luồng camera — %lu nút",
+                      (unsigned long)total]
+-            footer:@"Recording-related nodes found on this device. A node marked "
+-                    "“render” that we do not yet hook is the likely reason a "
+-                    "recorded video still shows the real camera. Use Copy for the "
+-                    "full node list."
++            footer:@"Danh sách nút liên quan đến quay video trên thiết bị. Bấm Sao chép để lấy danh sách đầy đủ."
+               rows:graphRows]];
+     }
+ 
+@@ -402,8 +372,8 @@
+ // -- Copy a report -------------------------------------------------------
+ - (void)copyReport {
+     NSMutableString *s = [NSMutableString string];
+-    [s appendString:@"Wam Bam VCam diagnostics\n"];
+-    [s appendFormat:@"app version %@\n\n",
++    [s appendString:@"Chẩn đoán Vincent Cam\n"];
++    [s appendFormat:@"Phiên bản ứng dụng %@\n\n",
+         NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] ?: @"?"];
+ 
+     for (VCamDiagSection *sec in self.sections) {
+@@ -420,7 +390,7 @@
+                                                 encoding:NSUTF8StringEncoding
+                                                    error:nil];
+     if (graph.length) {
+-        [s appendString:@"== Full capture graph ==\n"];
++        [s appendString:@"== Toàn bộ luồng camera ==\n"];
+         [s appendString:graph];
+         [s appendString:@"\n"];
+     }
+@@ -428,10 +398,8 @@
+     UIPasteboard.generalPasteboard.string = s;
+ 
+     UIAlertController *a = [UIAlertController
+-        alertControllerWithTitle:@"Copied"
+-                         message:@"Diagnostics copied to the clipboard. Paste it "
+-                                  "into a bug report along with your device and "
+-                                  "jailbreak."
++        alertControllerWithTitle:@"Đã sao chép"
++                         message:@"Đã sao chép chẩn đoán. Khi báo lỗi, gửi kèm mẫu iPhone, bản iOS và công cụ jailbreak."
+                   preferredStyle:UIAlertControllerStyleAlert];
+     [a addAction:[UIAlertAction actionWithTitle:@"OK"
+                                           style:UIAlertActionStyleDefault
+--- a/VCamPrefs/Resources/Info.plist
++++ b/VCamPrefs/Resources/Info.plist
+@@ -4,7 +4,7 @@
+ <plist version="1.0">
+ <dict>
+     <key>CFBundleDevelopmentRegion</key>
+-    <string>en</string>
++    <string>vi</string>
+     <key>CFBundleExecutable</key>
+     <string>WamBamVCamPrefs</string>
+     <key>CFBundleIdentifier</key>
+@@ -12,7 +12,7 @@
+     <key>CFBundleInfoDictionaryVersion</key>
+     <string>6.0</string>
+     <key>CFBundleName</key>
+-    <string>WamBamVCamPrefs</string>
++    <string>Vincent Cam</string>
+     <key>CFBundlePackageType</key>
+     <string>BNDL</string>
+     <key>CFBundleShortVersionString</key>
+--- a/VCamPrefs/Resources/Root.plist
++++ b/VCamPrefs/Resources/Root.plist
+@@ -4,71 +4,71 @@
+ <plist version="1.0">
+ <dict>
+     <key>title</key>
+-    <string>Wam Bam VCam</string>
++    <string>Vincent Cam</string>
+     <key>items</key>
+     <array>
+ 
+         <dict>
+             <key>cell</key>       <string>PSGroupCell</string>
+             <key>footerText</key>
+-            <string>This pane covers the common toggles. Media import, per-app selection and framing live in the Wam Bam VCam app.</string>
++            <string>Mở ứng dụng Vincent Cam để nhập tệp, chọn ứng dụng và căn khung.</string>
+         </dict>
+         <dict>
+             <key>cell</key>       <string>PSButtonCell</string>
+-            <key>label</key>      <string>Open Wam Bam VCam</string>
++            <key>label</key>      <string>Mở Vincent Cam</string>
+             <key>action</key>     <string>openApp</string>
+         </dict>
+ 
+         <dict>
+             <key>cell</key>       <string>PSGroupCell</string>
+-            <key>label</key>      <string>Virtual Camera</string>
++            <key>label</key>      <string>Camera ảo</string>
+         </dict>
+         <dict>
+             <key>cell</key>       <string>PSSwitchCell</string>
+             <key>key</key>        <string>enabled</string>
+-            <key>label</key>      <string>Enable VCam</string>
++            <key>label</key>      <string>Bật Vincent Cam</string>
+             <key>default</key>    <false/>
+         </dict>
+         <dict>
+             <key>cell</key>       <string>PSSwitchCell</string>
+             <key>key</key>        <string>paused</string>
+-            <key>label</key>      <string>Pause (real camera)</string>
++            <key>label</key>      <string>Tạm dừng (dùng camera thật)</string>
+             <key>default</key>    <false/>
+         </dict>
+ 
+         <dict>
+             <key>cell</key>       <string>PSGroupCell</string>
+-            <key>label</key>      <string>Media Source</string>
++            <key>label</key>      <string>Nguồn ảnh và video</string>
+             <key>footerText</key>
+-            <string>Pick media in the app. This field is here for advanced use — point it at any readable path.</string>
++            <string>Chọn ảnh hoặc video trong ứng dụng. Có thể nhập trực tiếp đường dẫn đến tệp mà Vincent Cam đọc được.</string>
+         </dict>
+         <dict>
+             <key>cell</key>       <string>PSEditTextCell</string>
+             <key>key</key>        <string>sourcePath</string>
+-            <key>label</key>      <string>Media Path</string>
++            <key>label</key>      <string>Đường dẫn tệp</string>
+             <key>placeholder</key><string>/var/mobile/Library/WamBamVCam/source.mov</string>
+         </dict>
+ 
+         <dict>
+             <key>cell</key>       <string>PSGroupCell</string>
+-            <key>label</key>      <string>Framing</string>
++            <key>label</key>      <string>Căn khung</string>
+             <key>footerText</key>
+-            <string>Fill crops to the camera's aspect ratio so no black bars appear. Fit letterboxes instead. Use 90° or 270° for landscape footage.</string>
++            <string>Lấp đầy cắt nguồn theo tỷ lệ camera. Vừa khung giữ nguyên tỷ lệ và có thể thêm viền đen. Có thể xoay 90° hoặc 270° cho nguồn nằm ngang.</string>
+         </dict>
+         <dict>
+             <key>cell</key>       <string>PSSegmentCell</string>
+             <key>key</key>        <string>fitMode</string>
+-            <key>label</key>      <string>Fit Mode</string>
++            <key>label</key>      <string>Kiểu căn khung</string>
+             <key>default</key>    <integer>0</integer>
+             <key>validValues</key>
+             <array><integer>0</integer><integer>1</integer><integer>2</integer></array>
+             <key>validTitles</key>
+-            <array><string>Fill</string><string>Fit</string><string>Stretch</string></array>
++            <array><string>Lấp đầy</string><string>Vừa khung</string><string>Kéo dãn</string></array>
+         </dict>
+         <dict>
+             <key>cell</key>       <string>PSSegmentCell</string>
+             <key>key</key>        <string>rotation</string>
+-            <key>label</key>      <string>Rotation</string>
++            <key>label</key>      <string>Xoay</string>
+             <key>default</key>    <integer>0</integer>
+             <key>validValues</key>
+             <array><integer>0</integer><integer>90</integer><integer>180</integer><integer>270</integer></array>
+@@ -78,85 +78,85 @@
+         <dict>
+             <key>cell</key>       <string>PSSwitchCell</string>
+             <key>key</key>        <string>mirrorH</string>
+-            <key>label</key>      <string>Mirror Horizontally</string>
++            <key>label</key>      <string>Lật ngang</string>
+             <key>default</key>    <false/>
+         </dict>
+         <dict>
+             <key>cell</key>       <string>PSSwitchCell</string>
+             <key>key</key>        <string>mirrorV</string>
+-            <key>label</key>      <string>Mirror Vertically</string>
++            <key>label</key>      <string>Lật dọc</string>
+             <key>default</key>    <false/>
+         </dict>
+ 
+         <dict>
+             <key>cell</key>       <string>PSGroupCell</string>
+-            <key>label</key>      <string>Audio</string>
++            <key>label</key>      <string>Âm thanh</string>
+             <key>footerText</key>
+-            <string>None = silence. Video = the imported video's own audio. Mic = your real surroundings (toggle Mute below or from the HUD). Custom = the audio file below, looped.</string>
++            <string>Không: tắt âm thanh. Video: dùng âm thanh gốc. Micro: thu âm từ thiết bị. Tệp riêng: phát lặp tệp đã chọn.</string>
+         </dict>
+         <dict>
+             <key>cell</key>       <string>PSSegmentCell</string>
+             <key>key</key>        <string>audioMode</string>
+-            <key>label</key>      <string>Sound</string>
++            <key>label</key>      <string>Chế độ âm thanh</string>
+             <key>default</key>    <integer>2</integer>
+             <key>validValues</key>
+             <array><integer>0</integer><integer>1</integer><integer>2</integer><integer>3</integer></array>
+             <key>validTitles</key>
+-            <array><string>None</string><string>Video</string><string>Mic</string><string>Custom</string></array>
++            <array><string>Không</string><string>Video</string><string>Micro</string><string>Tệp riêng</string></array>
+         </dict>
+         <dict>
+             <key>cell</key>       <string>PSSwitchCell</string>
+             <key>key</key>        <string>audioMuted</string>
+-            <key>label</key>      <string>Mute Microphone</string>
++            <key>label</key>      <string>Tắt tiếng micro</string>
+             <key>default</key>    <false/>
+         </dict>
+         <dict>
+             <key>cell</key>       <string>PSEditTextCell</string>
+             <key>key</key>        <string>audioPath</string>
+-            <key>label</key>      <string>Custom Audio</string>
+-            <key>placeholder</key><string>pick in the app</string>
++            <key>label</key>      <string>Âm thanh riêng</string>
++            <key>placeholder</key><string>chọn trong ứng dụng</string>
+         </dict>
+ 
+         <dict>
+             <key>cell</key>       <string>PSGroupCell</string>
+-            <key>label</key>      <string>App Targeting</string>
++            <key>label</key>      <string>Phạm vi ứng dụng</string>
+             <key>footerText</key>
+-            <string>Off replaces the camera everywhere. On leaves the real camera intact except in the apps you choose in the app.</string>
++            <string>Bật để giới hạn Vincent Cam ở các ứng dụng đã chọn trong Vincent Cam.</string>
+         </dict>
+         <dict>
+             <key>cell</key>       <string>PSSwitchCell</string>
+             <key>key</key>        <string>perAppEnabled</string>
+-            <key>label</key>      <string>Per-App Mode</string>
++            <key>label</key>      <string>Theo từng ứng dụng</string>
+             <key>default</key>    <false/>
+         </dict>
+ 
+         <dict>
+             <key>cell</key>       <string>PSGroupCell</string>
+-            <key>label</key>      <string>SpringBoard HUD</string>
++            <key>label</key>      <string>Bong bóng trên màn hình chính</string>
+             <key>footerText</key>
+-            <string>The HUD is optional. If it is missing or unresponsive the app takes over every control — nothing is lost.</string>
++            <string>Nếu bong bóng chưa phản hồi, hãy điều chỉnh Vincent Cam trong ứng dụng.</string>
+         </dict>
+         <dict>
+             <key>cell</key>       <string>PSSwitchCell</string>
+             <key>key</key>        <string>hudEnabled</string>
+-            <key>label</key>      <string>Show HUD</string>
++            <key>label</key>      <string>Hiện bong bóng căn khung</string>
+             <key>default</key>    <true/>
+         </dict>
+         <dict>
+             <key>cell</key>       <string>PSButtonCell</string>
+-            <key>label</key>      <string>Check HUD Status</string>
++            <key>label</key>      <string>Kiểm tra bong bóng</string>
+             <key>action</key>     <string>checkHUD</string>
+         </dict>
+ 
+         <dict>
+             <key>cell</key>       <string>PSGroupCell</string>
+-            <key>label</key>      <string>Safety</string>
++            <key>label</key>      <string>An toàn</string>
+             <key>footerText</key>
+-            <string>If the camera daemon crashes three times in a row the tweak disables itself rather than risk a boot loop. Clear the kill switch once the cause is addressed.</string>
++            <string>Vincent Cam tự tắt nếu dịch vụ camera gặp sự cố ba lần liên tiếp. Hãy xử lý nguyên nhân trước khi mở khóa an toàn.</string>
+         </dict>
+         <dict>
+             <key>cell</key>       <string>PSButtonCell</string>
+-            <key>label</key>      <string>Clear Kill Switch</string>
++            <key>label</key>      <string>Mở khóa an toàn</string>
+             <key>action</key>     <string>clearKillSwitch</string>
+             <key>isDestructive</key> <true/>
+         </dict>
+--- a/VCamPrefs/VCamRootListController.m
++++ b/VCamPrefs/VCamRootListController.m
+@@ -67,47 +67,42 @@
+         NSString *message;
+         switch (a) {
+             case VCamHUDAvailabilityAvailable:
+-                message = @"The SpringBoard HUD is installed and responding.";
++                message = @"Bong bóng đã được cài đặt và đang phản hồi.";
+                 break;
+             case VCamHUDAvailabilityUnavailable:
+-                message = @"The HUD is not responding. Everything still works "
+-                           "from the Wam Bam VCam app, which has the full set of "
+-                           "controls. Open the app to drive the virtual camera "
+-                           "from there.";
++                message = @"Bong bóng không phản hồi. Hãy mở Vincent Cam để dùng các nút điều khiển.";
+                 break;
+             default:
+-                message = @"Could not determine HUD status.";
++                message = @"Không xác định được trạng thái bong bóng.";
+                 break;
+         }
+-        [weakSelf alert:@"HUD Status" message:message];
++        [weakSelf alert:@"Trạng thái bong bóng" message:message];
+     }];
+ }
+ 
+ - (void)clearKillSwitch {
+     if (!vcam_bootguard_is_killed()) {
+-        [self alert:@"Kill Switch"
+-            message:@"The kill switch is not currently engaged. Nothing to clear."];
++        [self alert:@"Khóa an toàn"
++            message:@"Khóa an toàn đang tắt."];
+         return;
+     }
+ 
+     UIAlertController *a = [UIAlertController
+-        alertControllerWithTitle:@"Clear Kill Switch"
+-                         message:@"This re-enables injection into the camera "
+-                                  "daemon on the next launch. Clear it only once "
+-                                  "you have changed whatever caused the crashes."
++        alertControllerWithTitle:@"Mở khóa an toàn"
++                         message:@"Dịch vụ camera sẽ nạp lại tweak trong lần chạy tới. Hãy xử lý nguyên nhân gây lỗi trước khi mở khóa."
+                   preferredStyle:UIAlertControllerStyleAlert];
+ 
+-    [a addAction:[UIAlertAction actionWithTitle:@"Cancel"
++    [a addAction:[UIAlertAction actionWithTitle:@"Hủy"
+                                           style:UIAlertActionStyleCancel
+                                         handler:nil]];
+ 
+     __weak typeof(self) weakSelf = self;
+-    [a addAction:[UIAlertAction actionWithTitle:@"Clear"
++    [a addAction:[UIAlertAction actionWithTitle:@"Mở khóa"
+                                           style:UIAlertActionStyleDestructive
+                                         handler:^(UIAlertAction *x) {
+         vcam_bootguard_clear_killed();
+-        [weakSelf alert:@"Done"
+-                message:@"Kill switch cleared. Respring or reboot to apply."];
++        [weakSelf alert:@"Xong"
++                message:@"Đã mở khóa an toàn. Tải lại SpringBoard hoặc khởi động lại máy để áp dụng."];
+     }]];
+ 
+     [self presentViewController:a animated:YES completion:nil];
+@@ -130,9 +125,8 @@
+             return;
+         }
+     }
+-    [self alert:@"Open the App"
+-        message:@"Launch \"Wam Bam VCam\" from your home screen for media import, "
+-                 "per-app selection and the full control set."];
++    [self alert:@"Mở ứng dụng"
++        message:@"Mở Vincent Cam trên màn hình chính để nhập tệp, chọn ứng dụng và dùng đầy đủ các nút điều khiển."];
+ }
+ 
+ - (void)alert:(NSString *)title message:(NSString *)message {
+--- a/layout/Library/PreferenceLoader/Preferences/WamBamVCam.plist
++++ b/layout/Library/PreferenceLoader/Preferences/WamBamVCam.plist
+@@ -14,7 +14,7 @@
+         <key>isController</key>
+         <true/>
+         <key>label</key>
+-        <string>Wam Bam VCam</string>
++        <string>Vincent Cam</string>
+     </dict>
+ </dict>
+ </plist>
