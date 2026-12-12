@@ -95,7 +95,11 @@ jobs:
             TARGET_CODESIGN=/usr/bin/codesign 'TARGET_CODESIGN_FLAGS=--force --sign - --timestamp=none'
           bundle="$(find "$RUNNER_TEMP/prefs-stage" -type d -name WamBamVCamPrefs.bundle -print)"
           test -d "$bundle"
-          codesign --verify --strict "$bundle/WamBamVCamPrefs"
+          signed="$RUNNER_TEMP/WamBamVCamPrefs"
+          cp "$bundle/WamBamVCamPrefs" "$signed"
+          codesign --force --sign - --timestamp=none "$signed"
+          codesign --verify --strict "$signed"
+          cp "$signed" "$bundle/WamBamVCamPrefs"
           echo "VINCENT_PREFS=$bundle" >> "$GITHUB_ENV"
       - name: Check selected logos are checked in
         id: logos
