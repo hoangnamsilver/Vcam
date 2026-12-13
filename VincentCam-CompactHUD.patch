@@ -1175,8 +1175,8 @@
  /// a manual override toggle explain the situation.
  @interface VCamMainViewController : UITableViewController
 +- (BOOL)presentPhotoPickerWithReturnToken:(nullable NSString *)token
-+                                   from:(UIViewController *)presenter
-+                             completion:(void (^)(NSString * _Nullable errorText))completion;
++                                   from:(UIViewController * _Nonnull)presenter
++                             completion:(void (^ _Nonnull)(NSString * _Nullable errorText))completion;
  @end
 --- a/VCamApp/VCamMainViewController.m
 +++ b/VCamApp/VCamMainViewController.m
