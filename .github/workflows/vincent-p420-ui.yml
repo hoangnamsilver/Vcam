@@ -1,0 +1,215 @@
+name: Vincent Cam compact HUD (roothide)
+
+on:
+  push:
+    branches: [hud-vi-roothide]
+    paths:
+      - .github/workflows/vincent-p420-ui.yml
+      - VincentCam-CompactHUD.patch
+
+permissions:
+  contents: read
+
+jobs:
+  compact-hud:
+    runs-on: macos-26-intel
+    timeout-minutes: 25
+    steps:
+      - name: Checkout HUD changes
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Checkout base source
+        uses: actions/checkout@v4
+        with:
+          ref: 8133dfea934e80796a3788e5b779912e8733a87a
+          path: vcam-base
+          persist-credentials: false
+      - name: Apply HUD and picker changes
+        working-directory: vcam-base
+        run: |
+          set -euo pipefail
+          git apply --check ../VincentCam-CompactHUD.patch
+          git apply ../VincentCam-CompactHUD.patch
+      - name: Restore matching roothide toolchain
+        id: theos-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/theos
+          key: theos-roothide-${{ runner.os }}-v2
+      - name: Install roothide toolchain
+        if: steps.theos-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          git clone --recursive https://github.com/roothide/theos.git "$HOME/theos"
+          sdk_path="$(xcrun --sdk iphoneos --show-sdk-path)"
+          sdk_version="$(xcrun --sdk iphoneos --show-sdk-version)"
+          mkdir -p "$HOME/theos/sdks"
+          ln -s "$sdk_path" "$HOME/theos/sdks/iPhoneOS$sdk_version.sdk"
+      - name: Build SpringBoard HUD
+        working-directory: vcam-base
+        run: |
+          set -euo pipefail
+          export THEOS="$HOME/theos"
+          cat > VCamSpringBoard/control <<'EOF'
+          Package: com.namapple.wambamvcam.hudvi
+          Name: Wam Bam VCam - Framing HUD
+          Version: 1.0.0-1
+          Architecture: iphoneos-arm64e
+          Maintainer: Nam Apple
+          Description: SpringBoard Framing HUD.
+          EOF
+          make -C VCamSpringBoard all stage FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide \
+            THEOS_STAGING_DIR="$RUNNER_TEMP/hud-stage" \
+            TARGET_CODESIGN=/usr/bin/codesign 'TARGET_CODESIGN_FLAGS=--force --sign - --timestamp=none'
+          binary="$(find "$RUNNER_TEMP/hud-stage" -type f -name WBFCVCamSpring.dylib -print)"
+          test -f "$binary"
+          architectures=" $(lipo -archs "$binary") "
+          [[ "$architectures" == *" arm64 "* && "$architectures" == *" arm64e "* ]]
+          codesign --verify --strict "$binary"
+          echo "HUD_BINARY=$binary" >> "$GITHUB_ENV"
+      - name: Build photo picker companion UI
+        working-directory: vcam-base
+        run: |
+          set -euo pipefail
+          export THEOS="$HOME/theos"
+          cp VCamSpringBoard/control VCamApp/control
+          make -C VCamApp all stage FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide \
+            THEOS_STAGING_DIR="$RUNNER_TEMP/photo-ui-stage" \
+            TARGET_CODESIGN=/usr/bin/codesign 'TARGET_CODESIGN_FLAGS=--force --sign - --timestamp=none'
+          bundle="$(find "$RUNNER_TEMP/photo-ui-stage" -type d -name WamBamVCam.app -print)"
+          test -d "$bundle"
+          codesign --force --sign - --timestamp=none --entitlements VCamApp/entitlements.plist "$bundle/WamBamVCam"
+          codesign --verify --strict "$bundle/WamBamVCam"
+          echo "PHOTO_APP=$bundle" >> "$GITHUB_ENV"
+      - name: Package only the HUD and companion app UI
+        run: |
+          set -euo pipefail
+          staging="$RUNNER_TEMP/p420-ui-deb"
+          target=/Library/MobileSubstrate/DynamicLibraries/WBFCVCamSpring.dylib
+          app=/Applications/WamBamVCam.app
+          mkdir -p "$staging/DEBIAN" "$(dirname "$staging$target")" "$staging$app" dist
+          install -m 0644 "$HUD_BINARY" "$staging$target"
+          install -m 0755 "$PHOTO_APP/WamBamVCam" "$staging$app/WamBamVCam"
+          install -m 0644 "$PHOTO_APP/Info.plist" "$staging$app/Info.plist"
+          sips -z 120 120 VincentApp-source.png --out "$staging$app/VincentAppIcon@2x.png"
+          sips -z 180 180 VincentApp-source.png --out "$staging$app/VincentAppIcon@3x.png"
+          sips -z 144 144 VincentHud-source.png --out "$staging$app/VincentHud.png"
+          cat > "$staging/DEBIAN/control" <<'EOF'
+          Package: com.namapple.vincentcam.hudp420
+          Name: Vincent Cam - HUD va bieu tuong
+          Version: 1.0.0-2
+          Architecture: iphoneos-arm64e
+          Maintainer: Nam Apple
+          Section: Addons
+          Priority: optional
+          Depends: com.yiffysec.wambamvcam (= 1.0.0-vi-p420)
+          Conflicts: com.namapple.wambamvcam.hudvi
+          Description: Compact Vincent Cam HUD and photo picker for the p420 edition.
+           Contains only the companion app, SpringBoard HUD, and icon resources.
+          EOF
+          cat > "$staging/DEBIAN/preinst" <<'EOF'
+          #!/bin/sh
+          set -eu
+          package=com.namapple.vincentcam.hudp420
+          hud=/Library/MobileSubstrate/DynamicLibraries/WBFCVCamSpring.dylib
+          app=/Applications/WamBamVCam.app
+          case "${1:-}" in
+              install|upgrade)
+                  for path in "$hud" "$app/WamBamVCam" "$app/Info.plist"; do
+                      owner="$(dpkg-divert --listpackage "$path")"
+                      case "$owner" in
+                          "$package"|"") ;;
+                          *) printf '%s\n' "UI file already diverted by $owner: $path" >&2; exit 1 ;;
+                      esac
+                  done
+                  added=""
+                  rollback() {
+                      for path in $added; do
+                          dpkg-divert --package "$package" --divert "$path.vincent-original" --rename --remove "$path"
+                      done
+                  }
+                  trap rollback EXIT
+                  for path in "$hud" "$app/WamBamVCam" "$app/Info.plist"; do
+                      if [ -z "$(dpkg-divert --listpackage "$path")" ]; then
+                          dpkg-divert --package "$package" --divert "$path.vincent-original" --rename --add "$path"
+                          added="$path $added"
+                      fi
+                  done
+                  trap - EXIT
+                  ;;
+          esac
+          EOF
+          cat > "$staging/DEBIAN/postinst" <<'EOF'
+          #!/bin/sh
+          if [ "${1:-}" = configure ]; then
+              uicache --all >/dev/null 2>&1 || uicache >/dev/null 2>&1 || true
+          fi
+          EOF
+          cat > "$staging/DEBIAN/postrm" <<'EOF'
+          #!/bin/sh
+          set -eu
+          package=com.namapple.vincentcam.hudp420
+          hud=/Library/MobileSubstrate/DynamicLibraries/WBFCVCamSpring.dylib
+          app=/Applications/WamBamVCam.app
+          case "${1:-}" in
+              remove|purge|abort-install)
+                  for path in "$app/Info.plist" "$app/WamBamVCam" "$hud"; do
+                      if [ "$(dpkg-divert --listpackage "$path")" = "$package" ]; then
+                          dpkg-divert --package "$package" --divert "$path.vincent-original" --rename --remove "$path"
+                      fi
+                  done
+                  uicache --all >/dev/null 2>&1 || uicache >/dev/null 2>&1 || true
+                  ;;
+          esac
+          EOF
+          for script in preinst postinst postrm; do
+              chmod 0755 "$staging/DEBIAN/$script"
+              sh -n "$staging/DEBIAN/$script"
+          done
+          output=dist/Vincent-Cam-HUD-1.0.0-2-for-p420-roothide.deb
+          python3 - "$staging" "$output" "$target" "$app/WamBamVCam" "$app/Info.plist" "$app/VincentAppIcon@2x.png" "$app/VincentAppIcon@3x.png" "$app/VincentHud.png" <<'PY'
+          import gzip
+          import io
+          from pathlib import Path
+          import sys
+          import tarfile
+
+          root, output = map(Path, sys.argv[1:3])
+          targets = [name.lstrip("/") for name in sys.argv[3:]]
+
+          def make_tar(paths, prefix):
+              buf = io.BytesIO()
+              with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+                  for path in paths:
+                      name = "./" + path.relative_to(prefix).as_posix()
+                      info = tar.gettarinfo(str(path), arcname=name)
+                      info.uid = info.gid = info.mtime = 0
+                      info.uname = info.gname = "root"
+                      if info.isfile():
+                          with path.open("rb") as data:
+                              tar.addfile(info, data)
+                      else:
+                          tar.addfile(info)
+              return gzip.compress(buf.getvalue(), mtime=0)
+
+          def ar_member(name, data):
+              return (f"{name + '/':<16}{0:<12}{0:<6}{0:<6}{'100644':<8}{len(data):<10}`\n".encode()
+                      + data + (b"\n" if len(data) % 2 else b""))
+
+          controls = root / "DEBIAN"
+          control = make_tar(sorted(controls.iterdir()), controls)
+          files = [root / name for name in targets]
+          dirs = sorted({parent for file in files for parent in file.parents if root in parent.parents})
+          payload = make_tar(dirs + files, root)
+          with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as tar:
+              assert [e.name for e in tar if e.isfile()] == ["./" + name for name in targets]
+          output.write_bytes(b"!<arch>\n" + ar_member("debian-binary", b"2.0\n")
+                             + ar_member("control.tar.gz", control) + ar_member("data.tar.gz", payload))
+          PY
+      - name: Upload Vincent Cam HUD
+        uses: actions/upload-artifact@v4
+        with:
+          name: vincent-cam-compact-hud-roothide
+          path: dist/*.deb
+          if-no-files-found: error
