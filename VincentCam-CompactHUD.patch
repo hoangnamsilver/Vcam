@@ -1247,11 +1247,11 @@
 +    const float step = 0.10f;
 +    // Calibrate the HUD against the movement seen in the preview.
 +    if (sender == _left || sender == _right) {
-+        BOOL reverse = [cfg boolForKey:VCamHUDReverseHorizontalKey defaultValue:NO];
++        BOOL reverse = [cfg boolForKey:VCamHUDReverseHorizontalKey defaultValue:YES];
 +        float delta = sender == _right ? step : -step;
 +        cfg.panX += reverse ? -delta : delta;
 +    } else if (sender == _up || sender == _down) {
-+        BOOL reverse = [cfg boolForKey:VCamHUDReverseVerticalKey defaultValue:NO];
++        BOOL reverse = [cfg boolForKey:VCamHUDReverseVerticalKey defaultValue:YES];
 +        float delta = sender == _up ? step : -step;
 +        cfg.panY += reverse ? -delta : delta;
 +    }
@@ -2890,7 +2890,7 @@
 -        [VCamRow buttonRow:@"Reset Framing"
 +        [VCamRow switchRow:@"Đảo mũi tên ngang HUD"
 +                  subtitle:@"Trái và phải"
-+                       get:^BOOL { return [cfg boolForKey:VCamHUDReverseHorizontalKey defaultValue:NO]; }
++                       get:^BOOL { return [cfg boolForKey:VCamHUDReverseHorizontalKey defaultValue:YES]; }
 +                       set:^(BOOL v) {
 +                           [cfg reload];
 +                           [cfg setObject:@(v) forKey:VCamHUDReverseHorizontalKey];
@@ -2898,7 +2898,7 @@
 +                       }],
 +        [VCamRow switchRow:@"Đảo mũi tên dọc HUD"
 +                  subtitle:@"Lên và xuống"
-+                       get:^BOOL { return [cfg boolForKey:VCamHUDReverseVerticalKey defaultValue:NO]; }
++                       get:^BOOL { return [cfg boolForKey:VCamHUDReverseVerticalKey defaultValue:YES]; }
 +                       set:^(BOOL v) {
 +                           [cfg reload];
 +                           [cfg setObject:@(v) forKey:VCamHUDReverseVerticalKey];
