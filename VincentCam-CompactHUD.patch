@@ -1,6 +1,17 @@
 --- a/Shared/VCamConfig.h
 +++ b/Shared/VCamConfig.h
-@@ -56,6 +56,9 @@
+@@ -11,6 +11,10 @@
+ #pragma once
+ #import <Foundation/Foundation.h>
+ #import "VCamSharedState.h"
++
++// Persistent arrow direction overrides used by the HUD.
++#define VCamHUDReverseHorizontalKey @"hudReverseHorizontal"
++#define VCamHUDReverseVerticalKey @"hudReverseVertical"
+ 
+ NS_ASSUME_NONNULL_BEGIN
+ 
+@@ -56,6 +60,9 @@
  @property (nonatomic, assign) VCamCameraScope cameraScope;
  @property (nonatomic, assign) BOOL           advancedHooks;
  
@@ -12,10 +23,359 @@
  
 --- a/Shared/VCamConfig.m
 +++ b/Shared/VCamConfig.m
-@@ -68,6 +68,21 @@
- }
- 
- // -- raw access ----------------------------------------------------------
+@@ -1,282 +1,297 @@
+-// VCamConfig.m -- Durable configuration layer
+-#import "VCamConfig.h"
+-#import "VCamTypes.h"
+-#import "VCamPaths.h"
+-
+-@implementation VCamConfig {
+-    NSMutableDictionary *_dict;
+-    dispatch_queue_t     _q;
+-}
+-
+-+ (instancetype)shared {
+-    static VCamConfig *s;
+-    static dispatch_once_t once;
+-    dispatch_once(&once, ^{ s = [[self alloc] init]; });
+-    return s;
+-}
+-
+-- (instancetype)init {
+-    if (!(self = [super init])) return nil;
+-    _dict = [NSMutableDictionary dictionary];
+-    _q    = dispatch_queue_create("com.yiffysec.vcam.config", DISPATCH_QUEUE_SERIAL);
+-    return self;
+-}
+-
+-// -- load / reload / commit ----------------------------------------------
+-- (void)load {
+-    [self reload];
+-}
+-
+-- (void)reload {
+-    NSDictionary *onDisk = [NSDictionary dictionaryWithContentsOfFile:VCamConfigPath()];
+-    dispatch_sync(_q, ^{
+-        [_dict removeAllObjects];
+-        if (onDisk) [_dict addEntriesFromDictionary:onDisk];
+-    });
+-
+-    // Publish WITHOUT notifying. Listeners call reload in response to the
+-    // config-changed notification, so notifying here would make every reload
+-    // trigger another round of reloads in every process -- an endless loop.
+-    [self publishQuiet:YES];
+-}
+-
+-- (void)commit {
+-    __block NSDictionary *copy;
+-    dispatch_sync(_q, ^{ copy = [_dict copy]; });
+-
+-    NSString *configPath = VCamConfigPath();
+-
+-    [[NSFileManager defaultManager] createDirectoryAtPath:VCamLibraryDir()
+-                             withIntermediateDirectories:YES
+-                                              attributes:nil
+-                                                   error:nil];
+-
+-    // Atomic replace so the daemon never observes a half-written plist.
+-    NSString *tmp = [configPath stringByAppendingPathExtension:@"tmp"];
+-    if ([copy writeToFile:tmp atomically:YES]) {
+-        NSFileManager *fm = [NSFileManager defaultManager];
+-        [fm removeItemAtPath:configPath error:nil];
+-        [fm moveItemAtPath:tmp toPath:configPath error:nil];
+-        // World-readable: the daemon runs as a different user.
+-        [fm setAttributes:@{ NSFilePosixPermissions: @(0644) }
+-             ofItemAtPath:configPath error:nil];
+-    } else {
+-        VCamLogE("VCamConfig: failed to write %{public}@", configPath);
+-    }
+-
+-    [self publish];
+-}
+-
+-// -- raw access ----------------------------------------------------------
+-- (id)objectForKey:(NSString *)key {
+-    if (!key) return nil;
+-    __block id v = nil;
+-    dispatch_sync(_q, ^{ v = _dict[key]; });
+-    return v;
+-}
+-
+-- (void)setObject:(id)value forKey:(NSString *)key {
+-    if (!key) return;
+-    dispatch_sync(_q, ^{
+-        if (value) _dict[key] = value;
+-        else       [_dict removeObjectForKey:key];
+-    });
+-}
+-
+-- (BOOL)boolForKey:(NSString *)key defaultValue:(BOOL)def {
+-    id v = [self objectForKey:key];
+-    return v ? [v boolValue] : def;
+-}
+-
+-- (NSInteger)integerForKey:(NSString *)key defaultValue:(NSInteger)def {
+-    id v = [self objectForKey:key];
+-    return v ? [v integerValue] : def;
+-}
+-
+-- (float)floatForKey:(NSString *)key defaultValue:(float)def {
+-    id v = [self objectForKey:key];
+-    return v ? [v floatValue] : def;
+-}
+-
+-- (NSString *)stringForKey:(NSString *)key {
+-    id v = [self objectForKey:key];
+-    return [v isKindOfClass:NSString.class] ? v : nil;
+-}
+-
+-// -- typed properties ----------------------------------------------------
+-#define VCAM_BOOL_PROP(getter, setter, key, def)                     \
+-- (BOOL)getter { return [self boolForKey:@key defaultValue:def]; }   \
+-- (void)setter:(BOOL)v {                                             \
+-    [self setObject:@(v) forKey:@key];                               \
+-    [self commit];                                                   \
+-}
+-
+-VCAM_BOOL_PROP(enabled,       setEnabled,       kVCamPrefEnabled,      NO)
+-VCAM_BOOL_PROP(paused,        setPaused,        kVCamPrefPaused,       NO)
+-VCAM_BOOL_PROP(mirrorH,       setMirrorH,       kVCamPrefMirrorH,      NO)
+-VCAM_BOOL_PROP(mirrorV,       setMirrorV,       kVCamPrefMirrorV,      NO)
+-VCAM_BOOL_PROP(hudEnabled,    setHudEnabled,    kVCamPrefHUDEnabled,   YES)
+-VCAM_BOOL_PROP(audioMuted,    setAudioMuted,    kVCamPrefAudioMuted,   NO)
+-VCAM_BOOL_PROP(perAppEnabled, setPerAppEnabled, kVCamPrefPerAppEnabled, NO)
+-// Audio + movie-recording hooks default ON. Turn off if an app that drives those
+-// paths misbehaves; preview substitution keeps working regardless.
+-VCAM_BOOL_PROP(advancedHooks, setAdvancedHooks, kVCamPrefAdvancedHooks, YES)
+-
+-#undef VCAM_BOOL_PROP
+-
+-- (VCamCameraScope)cameraScope {
+-    return (VCamCameraScope)[self integerForKey:@kVCamPrefCameraScope
+-                                   defaultValue:VCamCameraBoth];
+-}
+-- (void)setCameraScope:(VCamCameraScope)s {
+-    [self setObject:@(s) forKey:@kVCamPrefCameraScope];
+-    [self commit];
+-}
+-
+-// Audio mode, with one-time migration from the old useRealAudio boolean so an
+-// upgrade keeps the user's prior choice: real mic -> Microphone, off -> None.
+-- (VCamAudioMode)audioMode {
+-    id raw = [self objectForKey:@kVCamPrefAudioMode];
+-    if (raw) return (VCamAudioMode)[raw integerValue];
+-
+-    id legacy = [self objectForKey:@kVCamPrefUseRealAudio];
+-    if (legacy) return [legacy boolValue] ? VCamAudioMicrophone : VCamAudioNone;
+-
+-    return VCamAudioMicrophone;   // default: hear the real surroundings
+-}
+-- (void)setAudioMode:(VCamAudioMode)m {
+-    [self setObject:@(m) forKey:@kVCamPrefAudioMode];
+-    [self commit];
+-}
+-
+-- (VCamSourceType)sourceType {
+-    return (VCamSourceType)[self integerForKey:@kVCamPrefSourceType defaultValue:VCamSourceNone];
+-}
+-- (void)setSourceType:(VCamSourceType)t {
+-    [self setObject:@(t) forKey:@kVCamPrefSourceType];
+-    [self commit];
+-}
+-
+-- (VCamFitMode)fitMode {
+-    return (VCamFitMode)[self integerForKey:@kVCamPrefFitMode defaultValue:kVCamDefaultFitMode];
+-}
+-- (void)setFitMode:(VCamFitMode)m {
+-    [self setObject:@(m) forKey:@kVCamPrefFitMode];
+-    [self commit];
+-}
+-
+-- (VCamRotation)rotation {
+-    return (VCamRotation)[self integerForKey:@kVCamPrefRotation defaultValue:kVCamDefaultRotation];
+-}
+-- (void)setRotation:(VCamRotation)r {
+-    [self setObject:@(r) forKey:@kVCamPrefRotation];
+-    [self commit];
+-}
+-
+-- (float)zoom {
+-    float z = [self floatForKey:@kVCamPrefZoom defaultValue:kVCamDefaultZoom];
+-    return (z > 0.0f) ? z : kVCamDefaultZoom;
+-}
+-- (void)setZoom:(float)z {
+-    [self setObject:@(MAX(0.1f, z)) forKey:@kVCamPrefZoom];
+-    [self commit];
+-}
+-
+-- (float)panX { return [self floatForKey:@kVCamPrefPanX defaultValue:0.0f]; }
+-- (void)setPanX:(float)v {
+-    [self setObject:@(MAX(-1.0f, MIN(1.0f, v))) forKey:@kVCamPrefPanX];
+-    [self commit];
+-}
+-
+-- (float)panY { return [self floatForKey:@kVCamPrefPanY defaultValue:0.0f]; }
+-- (void)setPanY:(float)v {
+-    [self setObject:@(MAX(-1.0f, MIN(1.0f, v))) forKey:@kVCamPrefPanY];
+-    [self commit];
+-}
+-
+-- (NSString *)sourcePath { return [self stringForKey:@kVCamPrefSourcePath]; }
+-- (void)setSourcePath:(NSString *)p {
+-    [self setObject:p forKey:@kVCamPrefSourcePath];
+-    [self commit];
+-    vcam_notify_post(kVCamNotifyMediaChanged);
+-}
+-
+-- (NSString *)audioPath { return [self stringForKey:@kVCamPrefAudioPath]; }
+-- (void)setAudioPath:(NSString *)p {
+-    [self setObject:p forKey:@kVCamPrefAudioPath];
+-    [self commit];
+-    vcam_notify_post(kVCamNotifyMediaChanged);
+-}
+-
+-- (NSArray<NSString *> *)perAppList {
+-    id v = [self objectForKey:@kVCamPrefPerAppList];
+-    return [v isKindOfClass:NSArray.class] ? v : @[];
+-}
+-- (void)setPerAppList:(NSArray<NSString *> *)list {
+-    [self setObject:(list ?: @[]) forKey:@kVCamPrefPerAppList];
+-    [self commit];
+-}
+-
+-- (BOOL)isAppEnabled:(NSString *)bundleID {
+-    if (!bundleID.length) return NO;
+-    if (!self.perAppEnabled) return YES;   // system-wide mode
+-    return [self.perAppList containsObject:bundleID];
+-}
+-
+-- (void)setApp:(NSString *)bundleID enabled:(BOOL)on {
+-    if (!bundleID.length) return;
+-    NSMutableArray *list = [self.perAppList mutableCopy];
+-    if (on) {
+-        if (![list containsObject:bundleID]) [list addObject:bundleID];
+-    } else {
+-        [list removeObject:bundleID];
+-    }
+-    self.perAppList = list;
+-}
+-
+-// -- publish to shared memory -------------------------------------------
+-- (VCamSharedState)snapshot {
+-    VCamSharedState s = {0};
+-    s.enabled       = self.enabled       ? 1 : 0;
+-    s.paused        = self.paused        ? 1 : 0;
+-    s.sourceType    = self.sourceType;
+-    s.fitMode       = self.fitMode;
+-    s.rotation      = self.rotation;
+-    s.zoom          = self.zoom;
+-    s.panX          = self.panX;
+-    s.panY          = self.panY;
+-    s.mirrorH       = self.mirrorH       ? 1 : 0;
+-    s.mirrorV       = self.mirrorV       ? 1 : 0;
+-    s.hudEnabled    = self.hudEnabled    ? 1 : 0;
+-    s.audioMode     = self.audioMode;
+-    s.audioMuted    = self.audioMuted    ? 1 : 0;
+-    s.perAppEnabled = self.perAppEnabled ? 1 : 0;
+-    s.cameraScope   = (uint8_t)self.cameraScope;
+-    s.advancedHooks = self.advancedHooks ? 1 : 0;
+-    return s;
+-}
+-
+-- (void)publish {
+-    [self publishQuiet:NO];
+-}
+-
+-- (void)publishQuiet:(BOOL)quiet {
+-    if (vcam_shm_open() != 0) return;
+-
+-    // Preserve the fields the configuration does not own: HUD liveness belongs
+-    // to SpringBoard, and the per-app verdict belongs to VCamClient. Stomping
+-    // either from here would make the daemon briefly act on stale values.
+-    VCamSharedState live;
+-    vcam_shm_read(&live);
+-
+-    VCamSharedState next = [self snapshot];
+-    next.hudHeartbeat    = live.hudHeartbeat;
+-    next.hudAlive        = live.hudAlive;
+-    next.clientAllowed   = live.clientAllowed;
+-    next.activeCameraPos = live.activeCameraPos;   // owned by VCamClient
+-
+-    if (quiet) vcam_shm_write_quiet(&next);
+-    else       vcam_shm_write(&next);
+-}
+-
+-@end
++// VCamConfig.m -- Durable configuration layer
++#import "VCamConfig.h"
++#import "VCamTypes.h"
++#import "VCamPaths.h"
++
++@implementation VCamConfig {
++    NSMutableDictionary *_dict;
++    dispatch_queue_t     _q;
++}
++
+++ (instancetype)shared {
++    static VCamConfig *s;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{ s = [[self alloc] init]; });
++    return s;
++}
++
++- (instancetype)init {
++    if (!(self = [super init])) return nil;
++    _dict = [NSMutableDictionary dictionary];
++    _q    = dispatch_queue_create("com.yiffysec.vcam.config", DISPATCH_QUEUE_SERIAL);
++    return self;
++}
++
++// -- load / reload / commit ----------------------------------------------
++- (void)load {
++    [self reload];
++}
++
++- (void)reload {
++    NSDictionary *onDisk = [NSDictionary dictionaryWithContentsOfFile:VCamConfigPath()];
++    dispatch_sync(_q, ^{
++        [_dict removeAllObjects];
++        if (onDisk) [_dict addEntriesFromDictionary:onDisk];
++    });
++
++    // Publish WITHOUT notifying. Listeners call reload in response to the
++    // config-changed notification, so notifying here would make every reload
++    // trigger another round of reloads in every process -- an endless loop.
++    [self publishQuiet:YES];
++}
++
++- (void)commit {
++    __block NSDictionary *copy;
++    dispatch_sync(_q, ^{ copy = [_dict copy]; });
++
++    NSString *configPath = VCamConfigPath();
++
++    [[NSFileManager defaultManager] createDirectoryAtPath:VCamLibraryDir()
++                             withIntermediateDirectories:YES
++                                              attributes:nil
++                                                   error:nil];
++
++    // Atomic replace so the daemon never observes a half-written plist.
++    NSString *tmp = [configPath stringByAppendingPathExtension:@"tmp"];
++    if ([copy writeToFile:tmp atomically:YES]) {
++        NSFileManager *fm = [NSFileManager defaultManager];
++        [fm removeItemAtPath:configPath error:nil];
++        [fm moveItemAtPath:tmp toPath:configPath error:nil];
++        // World-readable: the daemon runs as a different user.
++        [fm setAttributes:@{ NSFilePosixPermissions: @(0644) }
++             ofItemAtPath:configPath error:nil];
++    } else {
++        VCamLogE("VCamConfig: failed to write %{public}@", configPath);
++    }
++
++    [self publish];
++}
++
++// -- raw access ----------------------------------------------------------
 +- (void)resetFraming {
 +    dispatch_sync(_q, ^{
 +        [_dict addEntriesFromDictionary:@{
@@ -31,12 +391,221 @@
 +    [self commit];
 +}
 +
- - (id)objectForKey:(NSString *)key {
-     if (!key) return nil;
-     __block id v = nil;
++- (id)objectForKey:(NSString *)key {
++    if (!key) return nil;
++    __block id v = nil;
++    dispatch_sync(_q, ^{ v = _dict[key]; });
++    return v;
++}
++
++- (void)setObject:(id)value forKey:(NSString *)key {
++    if (!key) return;
++    dispatch_sync(_q, ^{
++        if (value) _dict[key] = value;
++        else       [_dict removeObjectForKey:key];
++    });
++}
++
++- (BOOL)boolForKey:(NSString *)key defaultValue:(BOOL)def {
++    id v = [self objectForKey:key];
++    return v ? [v boolValue] : def;
++}
++
++- (NSInteger)integerForKey:(NSString *)key defaultValue:(NSInteger)def {
++    id v = [self objectForKey:key];
++    return v ? [v integerValue] : def;
++}
++
++- (float)floatForKey:(NSString *)key defaultValue:(float)def {
++    id v = [self objectForKey:key];
++    return v ? [v floatValue] : def;
++}
++
++- (NSString *)stringForKey:(NSString *)key {
++    id v = [self objectForKey:key];
++    return [v isKindOfClass:NSString.class] ? v : nil;
++}
++
++// -- typed properties ----------------------------------------------------
++#define VCAM_BOOL_PROP(getter, setter, key, def)                     \
++- (BOOL)getter { return [self boolForKey:@key defaultValue:def]; }   \
++- (void)setter:(BOOL)v {                                             \
++    [self setObject:@(v) forKey:@key];                               \
++    [self commit];                                                   \
++}
++
++VCAM_BOOL_PROP(enabled,       setEnabled,       kVCamPrefEnabled,      NO)
++VCAM_BOOL_PROP(paused,        setPaused,        kVCamPrefPaused,       NO)
++VCAM_BOOL_PROP(mirrorH,       setMirrorH,       kVCamPrefMirrorH,      NO)
++VCAM_BOOL_PROP(mirrorV,       setMirrorV,       kVCamPrefMirrorV,      NO)
++VCAM_BOOL_PROP(hudEnabled,    setHudEnabled,    kVCamPrefHUDEnabled,   YES)
++VCAM_BOOL_PROP(audioMuted,    setAudioMuted,    kVCamPrefAudioMuted,   NO)
++VCAM_BOOL_PROP(perAppEnabled, setPerAppEnabled, kVCamPrefPerAppEnabled, NO)
++// Audio + movie-recording hooks default ON. Turn off if an app that drives those
++// paths misbehaves; preview substitution keeps working regardless.
++VCAM_BOOL_PROP(advancedHooks, setAdvancedHooks, kVCamPrefAdvancedHooks, YES)
++
++#undef VCAM_BOOL_PROP
++
++- (VCamCameraScope)cameraScope {
++    return (VCamCameraScope)[self integerForKey:@kVCamPrefCameraScope
++                                   defaultValue:VCamCameraBoth];
++}
++- (void)setCameraScope:(VCamCameraScope)s {
++    [self setObject:@(s) forKey:@kVCamPrefCameraScope];
++    [self commit];
++}
++
++// Audio mode, with one-time migration from the old useRealAudio boolean so an
++// upgrade keeps the user's prior choice: real mic -> Microphone, off -> None.
++- (VCamAudioMode)audioMode {
++    id raw = [self objectForKey:@kVCamPrefAudioMode];
++    if (raw) return (VCamAudioMode)[raw integerValue];
++
++    id legacy = [self objectForKey:@kVCamPrefUseRealAudio];
++    if (legacy) return [legacy boolValue] ? VCamAudioMicrophone : VCamAudioNone;
++
++    return VCamAudioMicrophone;   // default: hear the real surroundings
++}
++- (void)setAudioMode:(VCamAudioMode)m {
++    [self setObject:@(m) forKey:@kVCamPrefAudioMode];
++    [self commit];
++}
++
++- (VCamSourceType)sourceType {
++    return (VCamSourceType)[self integerForKey:@kVCamPrefSourceType defaultValue:VCamSourceNone];
++}
++- (void)setSourceType:(VCamSourceType)t {
++    [self setObject:@(t) forKey:@kVCamPrefSourceType];
++    [self commit];
++}
++
++- (VCamFitMode)fitMode {
++    return (VCamFitMode)[self integerForKey:@kVCamPrefFitMode defaultValue:kVCamDefaultFitMode];
++}
++- (void)setFitMode:(VCamFitMode)m {
++    [self setObject:@(m) forKey:@kVCamPrefFitMode];
++    [self commit];
++}
++
++- (VCamRotation)rotation {
++    return (VCamRotation)[self integerForKey:@kVCamPrefRotation defaultValue:kVCamDefaultRotation];
++}
++- (void)setRotation:(VCamRotation)r {
++    [self setObject:@(r) forKey:@kVCamPrefRotation];
++    [self commit];
++}
++
++- (float)zoom {
++    float z = [self floatForKey:@kVCamPrefZoom defaultValue:kVCamDefaultZoom];
++    return (z > 0.0f) ? z : kVCamDefaultZoom;
++}
++- (void)setZoom:(float)z {
++    [self setObject:@(MAX(0.1f, z)) forKey:@kVCamPrefZoom];
++    [self commit];
++}
++
++- (float)panX { return [self floatForKey:@kVCamPrefPanX defaultValue:0.0f]; }
++- (void)setPanX:(float)v {
++    [self setObject:@(MAX(-1.0f, MIN(1.0f, v))) forKey:@kVCamPrefPanX];
++    [self commit];
++}
++
++- (float)panY { return [self floatForKey:@kVCamPrefPanY defaultValue:0.0f]; }
++- (void)setPanY:(float)v {
++    [self setObject:@(MAX(-1.0f, MIN(1.0f, v))) forKey:@kVCamPrefPanY];
++    [self commit];
++}
++
++- (NSString *)sourcePath { return [self stringForKey:@kVCamPrefSourcePath]; }
++- (void)setSourcePath:(NSString *)p {
++    [self setObject:p forKey:@kVCamPrefSourcePath];
++    [self commit];
++    vcam_notify_post(kVCamNotifyMediaChanged);
++}
++
++- (NSString *)audioPath { return [self stringForKey:@kVCamPrefAudioPath]; }
++- (void)setAudioPath:(NSString *)p {
++    [self setObject:p forKey:@kVCamPrefAudioPath];
++    [self commit];
++    vcam_notify_post(kVCamNotifyMediaChanged);
++}
++
++- (NSArray<NSString *> *)perAppList {
++    id v = [self objectForKey:@kVCamPrefPerAppList];
++    return [v isKindOfClass:NSArray.class] ? v : @[];
++}
++- (void)setPerAppList:(NSArray<NSString *> *)list {
++    [self setObject:(list ?: @[]) forKey:@kVCamPrefPerAppList];
++    [self commit];
++}
++
++- (BOOL)isAppEnabled:(NSString *)bundleID {
++    if (!bundleID.length) return NO;
++    if (!self.perAppEnabled) return YES;   // system-wide mode
++    return [self.perAppList containsObject:bundleID];
++}
++
++- (void)setApp:(NSString *)bundleID enabled:(BOOL)on {
++    if (!bundleID.length) return;
++    NSMutableArray *list = [self.perAppList mutableCopy];
++    if (on) {
++        if (![list containsObject:bundleID]) [list addObject:bundleID];
++    } else {
++        [list removeObject:bundleID];
++    }
++    self.perAppList = list;
++}
++
++// -- publish to shared memory -------------------------------------------
++- (VCamSharedState)snapshot {
++    VCamSharedState s = {0};
++    s.enabled       = self.enabled       ? 1 : 0;
++    s.paused        = self.paused        ? 1 : 0;
++    s.sourceType    = self.sourceType;
++    s.fitMode       = self.fitMode;
++    s.rotation      = self.rotation;
++    s.zoom          = self.zoom;
++    s.panX          = self.panX;
++    s.panY          = self.panY;
++    s.mirrorH       = self.mirrorH       ? 1 : 0;
++    s.mirrorV       = self.mirrorV       ? 1 : 0;
++    s.hudEnabled    = self.hudEnabled    ? 1 : 0;
++    s.audioMode     = self.audioMode;
++    s.audioMuted    = self.audioMuted    ? 1 : 0;
++    s.perAppEnabled = self.perAppEnabled ? 1 : 0;
++    s.cameraScope   = (uint8_t)self.cameraScope;
++    s.advancedHooks = self.advancedHooks ? 1 : 0;
++    return s;
++}
++
++- (void)publish {
++    [self publishQuiet:NO];
++}
++
++- (void)publishQuiet:(BOOL)quiet {
++    if (vcam_shm_open() != 0) return;
++
++    // Preserve the fields the configuration does not own: HUD liveness belongs
++    // to SpringBoard, and the per-app verdict belongs to VCamClient. Stomping
++    // either from here would make the daemon briefly act on stale values.
++    VCamSharedState live;
++    vcam_shm_read(&live);
++
++    VCamSharedState next = [self snapshot];
++    next.hudHeartbeat    = live.hudHeartbeat;
++    next.hudAlive        = live.hudAlive;
++    next.clientAllowed   = live.clientAllowed;
++    next.activeCameraPos = live.activeCameraPos;   // owned by VCamClient
++
++    if (quiet) vcam_shm_write_quiet(&next);
++    else       vcam_shm_write(&next);
++}
++
++@end
 --- a/Shared/VCamFloatingHUD.h
 +++ b/Shared/VCamFloatingHUD.h
-@@ -1,28 +1,11 @@
+@@ -1,60 +1,43 @@
 -// VCamFloatingHUD.h -- The floating control pill, shared by two hosts
 -//
 -// The exact same window and controls are shown from two places:
@@ -50,13 +619,11 @@
 -// One implementation, two callers, so the controls never drift apart. The
 -// manager is defensive by construction: every entry point is safe to call from
 -// the main thread at any time, tolerates having no scene, and never throws.
-+// VCamFloatingHUD.h -- Framing bubble presented by SpringBoard.
-+// The window covers its scene and passes touches through outside the controls.
- 
- #pragma once
- #import <UIKit/UIKit.h>
- #import "VCamSharedState.h"
- 
+-
+-#pragma once
+-#import <UIKit/UIKit.h>
+-#import "VCamSharedState.h"
+-
 -// The shared HUD source is compiled into BOTH the SpringBoard tweak and the
 -// per-app client, and the client also loads into SpringBoard. Two dylibs in one
 -// process defining identically-named Objective-C classes makes the runtime
@@ -64,31 +631,87 @@
 -// HUD. Giving each host its own class names removes the collision. Each Makefile
 -// passes -DVCAM_HUD_HOST=SB or =CL; everything that uses these classes is
 -// compiled with the same value, so the references stay consistent.
-+// Prefix the runtime class names using the host's build flag.
- #ifndef VCAM_HUD_HOST
- #define VCAM_HUD_HOST Default
- #endif
-@@ -38,7 +21,7 @@
- 
- + (instancetype)shared;
- 
+-#ifndef VCAM_HUD_HOST
+-#define VCAM_HUD_HOST Default
+-#endif
+-#define VCAM__HUD_JOIN2(a, b) a##b
+-#define VCAM__HUD_JOIN(a, b)  VCAM__HUD_JOIN2(a, b)
+-#define VCamHUDWindow         VCAM__HUD_JOIN(VCamHUDWindow_,         VCAM_HUD_HOST)
+-#define VCamHUDViewController  VCAM__HUD_JOIN(VCamHUDViewController_, VCAM_HUD_HOST)
+-#define VCamFloatingHUD        VCAM__HUD_JOIN(VCamFloatingHUD_,       VCAM_HUD_HOST)
+-
+-NS_ASSUME_NONNULL_BEGIN
+-
+-@interface VCamFloatingHUD : NSObject
+-
+-+ (instancetype)shared;
+-
 -/// Create (if needed) and show the pill in `scene`, or in the process's active
-+/// Create (if needed) and show the bubble in `scene`, or in the process's active
- /// foreground window scene when `scene` is nil. Honours hudEnabled and the
- /// suppressed flag. Must be called on the main thread.
- - (void)presentInScene:(nullable UIWindowScene *)scene;
-@@ -49,7 +32,7 @@
- /// Re-read shared state and update the controls and visibility in place.
- - (void)refresh;
- 
+-/// foreground window scene when `scene` is nil. Honours hudEnabled and the
+-/// suppressed flag. Must be called on the main thread.
+-- (void)presentInScene:(nullable UIWindowScene *)scene;
+-
+-/// Tear the window down entirely.
+-- (void)dismiss;
+-
+-/// Re-read shared state and update the controls and visibility in place.
+-- (void)refresh;
+-
 -/// App switcher / lock screen want the pill hidden without destroying it.
+-- (void)setSuppressed:(BOOL)suppressed;
+-
+-/// YES once a window exists (whether or not it is currently visible).
+-@property (nonatomic, readonly) BOOL isPresented;
+-
+-@end
+-
+-NS_ASSUME_NONNULL_END
++// VCamFloatingHUD.h -- Framing bubble presented by SpringBoard.
++// The window covers its scene and passes touches through outside the controls.
++
++#pragma once
++#import <UIKit/UIKit.h>
++#import "VCamSharedState.h"
++
++// Prefix the runtime class names using the host's build flag.
++#ifndef VCAM_HUD_HOST
++#define VCAM_HUD_HOST Default
++#endif
++#define VCAM__HUD_JOIN2(a, b) a##b
++#define VCAM__HUD_JOIN(a, b)  VCAM__HUD_JOIN2(a, b)
++#define VCamHUDWindow         VCAM__HUD_JOIN(VCamHUDWindow_,         VCAM_HUD_HOST)
++#define VCamHUDViewController  VCAM__HUD_JOIN(VCamHUDViewController_, VCAM_HUD_HOST)
++#define VCamFloatingHUD        VCAM__HUD_JOIN(VCamFloatingHUD_,       VCAM_HUD_HOST)
++
++NS_ASSUME_NONNULL_BEGIN
++
++@interface VCamFloatingHUD : NSObject
++
+++ (instancetype)shared;
++
++/// Create (if needed) and show the bubble in `scene`, or in the process's active
++/// foreground window scene when `scene` is nil. Honours hudEnabled and the
++/// suppressed flag. Must be called on the main thread.
++- (void)presentInScene:(nullable UIWindowScene *)scene;
++
++/// Tear the window down entirely.
++- (void)dismiss;
++
++/// Re-read shared state and update the controls and visibility in place.
++- (void)refresh;
++
 +/// App switcher / lock screen hide the bubble without destroying it.
- - (void)setSuppressed:(BOOL)suppressed;
- 
- /// YES once a window exists (whether or not it is currently visible).
++- (void)setSuppressed:(BOOL)suppressed;
++
++/// YES once a window exists (whether or not it is currently visible).
++@property (nonatomic, readonly) BOOL isPresented;
++
++@end
++
++NS_ASSUME_NONNULL_END
 --- a/Shared/VCamFloatingHUD.m
 +++ b/Shared/VCamFloatingHUD.m
-@@ -1,298 +1,515 @@
+@@ -1,298 +1,520 @@
 -// VCamFloatingHUD.m -- see header. One pill, shared by SpringBoard and apps.
 +// VCamFloatingHUD.m -- Framing bubble and its floating controls.
  #import "VCamFloatingHUD.h"
@@ -524,6 +1147,45 @@
 -        _toggleBtn.backgroundColor   = [UIColor systemOrangeColor];
 -        [_toggleBtn setTitle:@"PAUSED" forState:UIControlStateNormal];
 -        _statusLabel.text            = @"Real cam";
+-    } else {
+-        _indicator.backgroundColor   = [UIColor systemGrayColor];
+-        _toggleBtn.backgroundColor   = [UIColor systemBlueColor];
+-        [_toggleBtn setTitle:@"OFF" forState:UIControlStateNormal];
+-        _statusLabel.text            = @"VCam";
+-    }
+-
+-    _pauseBtn.alpha  = st.enabled ? 1.0 : 0.35;
+-    _mirrorBtn.alpha = st.enabled ? 1.0 : 0.35;
+-    _mirrorBtn.layer.borderWidth = st.mirrorH ? 1.5 : 0.0;
+-    _mirrorBtn.layer.borderColor = [UIColor whiteColor].CGColor;
+-
+-    switch ((VCamCameraScope)st.cameraScope) {
+-        case VCamCameraBack:  [_cameraBtn setTitle:@"CAM: BACK"  forState:UIControlStateNormal]; break;
+-        case VCamCameraFront: [_cameraBtn setTitle:@"CAM: FRONT" forState:UIControlStateNormal]; break;
+-        case VCamCameraBoth:
+-        default:              [_cameraBtn setTitle:@"CAM: BOTH"  forState:UIControlStateNormal]; break;
+-    }
+-    _cameraBtn.alpha = st.enabled ? 1.0 : 0.35;
+-
+-    BOOL micMode = (st.audioMode == VCamAudioMicrophone);
+-    _muteBtn.hidden = !micMode;
+-    if (micMode) {
+-        BOOL muted = (st.audioMuted != 0);
+-        [_muteBtn setTitle:(muted ? @"MIC MUTED" : @"MIC LIVE")
+-                  forState:UIControlStateNormal];
+-        _muteBtn.backgroundColor = muted
+-            ? [UIColor systemRedColor]
+-            : [[UIColor systemGreenColor] colorWithAlphaComponent:0.85];
+-        _muteBtn.alpha = st.enabled ? 1.0 : 0.35;
+-    }
+-
+-    UIWindow *win = self.view.window;
+-    if (win) {
+-        CGFloat wantH = micMode ? 143 : 115;
+-        if (fabs(win.frame.size.height - wantH) > 0.5) {
+-            CGRect f = win.frame;
+-            f.size.height = wantH;
+-            win.frame = f;
 +    UIColor *color = !st.enabled ? UIColor.lightGrayColor
 +                                 : (st.paused ? UIColor.systemOrangeColor : _accent);
 +    _bubble.tintColor = color;
@@ -583,48 +1245,15 @@
 +- (void)panTapped:(UIButton *)sender {
 +    VCamConfig *cfg = [self currentConfig];
 +    const float step = 0.10f;
++    // Calibrate the HUD against the movement seen in the preview.
 +    if (sender == _left || sender == _right) {
-+        cfg.panX += sender == _left ? step : -step;
-     } else {
--        _indicator.backgroundColor   = [UIColor systemGrayColor];
--        _toggleBtn.backgroundColor   = [UIColor systemBlueColor];
--        [_toggleBtn setTitle:@"OFF" forState:UIControlStateNormal];
--        _statusLabel.text            = @"VCam";
--    }
--
--    _pauseBtn.alpha  = st.enabled ? 1.0 : 0.35;
--    _mirrorBtn.alpha = st.enabled ? 1.0 : 0.35;
--    _mirrorBtn.layer.borderWidth = st.mirrorH ? 1.5 : 0.0;
--    _mirrorBtn.layer.borderColor = [UIColor whiteColor].CGColor;
--
--    switch ((VCamCameraScope)st.cameraScope) {
--        case VCamCameraBack:  [_cameraBtn setTitle:@"CAM: BACK"  forState:UIControlStateNormal]; break;
--        case VCamCameraFront: [_cameraBtn setTitle:@"CAM: FRONT" forState:UIControlStateNormal]; break;
--        case VCamCameraBoth:
--        default:              [_cameraBtn setTitle:@"CAM: BOTH"  forState:UIControlStateNormal]; break;
--    }
--    _cameraBtn.alpha = st.enabled ? 1.0 : 0.35;
--
--    BOOL micMode = (st.audioMode == VCamAudioMicrophone);
--    _muteBtn.hidden = !micMode;
--    if (micMode) {
--        BOOL muted = (st.audioMuted != 0);
--        [_muteBtn setTitle:(muted ? @"MIC MUTED" : @"MIC LIVE")
--                  forState:UIControlStateNormal];
--        _muteBtn.backgroundColor = muted
--            ? [UIColor systemRedColor]
--            : [[UIColor systemGreenColor] colorWithAlphaComponent:0.85];
--        _muteBtn.alpha = st.enabled ? 1.0 : 0.35;
--    }
--
--    UIWindow *win = self.view.window;
--    if (win) {
--        CGFloat wantH = micMode ? 143 : 115;
--        if (fabs(win.frame.size.height - wantH) > 0.5) {
--            CGRect f = win.frame;
--            f.size.height = wantH;
--            win.frame = f;
-+        cfg.panY += sender == _down ? step : -step;
++        BOOL reverse = [cfg boolForKey:VCamHUDReverseHorizontalKey defaultValue:NO];
++        float delta = sender == _right ? step : -step;
++        cfg.panX += reverse ? -delta : delta;
++    } else if (sender == _up || sender == _down) {
++        BOOL reverse = [cfg boolForKey:VCamHUDReverseVerticalKey defaultValue:NO];
++        float delta = sender == _up ? step : -step;
++        cfg.panY += reverse ? -delta : delta;
 +    }
 +    [self refresh];
 +}
@@ -857,7 +1486,7 @@
  @implementation VCamFloatingHUD {
      VCamHUDWindow *_window;
      BOOL           _suppressed;
-@@ -328,13 +545,6 @@
+@@ -328,13 +550,6 @@
      @try {
          if (_window) { [self refresh]; return; }
  
@@ -871,7 +1500,7 @@
          UIWindowScene *s = [self resolveScene:scene];
          // Right after a respring SpringBoard's window scene may not be connected
          // yet; a scene-less window is invisible on modern iOS. Retry for a while
-@@ -347,14 +557,16 @@
+@@ -347,14 +562,16 @@
          }
          if (s) {
              _window = [[VCamHUDWindow alloc] initWithWindowScene:s];
@@ -893,7 +1522,7 @@
          [self applyVisibility];
      } @catch (NSException *ex) {
          VCamLogE("VCamHUD: present threw %{public}@", ex.reason);
-@@ -383,9 +595,13 @@
+@@ -383,9 +600,13 @@
      VCamSharedState st;
      vcam_shm_read(&st);
      BOOL shouldShow = st.hudEnabled && !_suppressed;
@@ -911,57 +1540,844 @@
  
 --- a/Shared/VCamHUDBridge.m
 +++ b/Shared/VCamHUDBridge.m
-@@ -45,13 +45,10 @@
-         case VCamHUDAvailabilityAvailable:
-             return nil;
-         case VCamHUDAvailabilityUnavailable:
+@@ -1,163 +1,160 @@
+-// VCamHUDBridge.m -- HUD liveness detection and fallback arbitration
+-#import "VCamHUDBridge.h"
+-#import "VCamTypes.h"
+-
+-@implementation VCamHUDBridge {
+-    VCamHUDAvailability _availability;
+-    int                 _pongToken;
+-    int                 _pingToken;
+-    BOOL                _probeInFlight;
+-    BOOL                _gotPong;
+-    NSMutableArray     *_pendingCompletions;
+-    dispatch_queue_t    _q;
+-}
+-
+-+ (instancetype)shared {
+-    static VCamHUDBridge *s;
+-    static dispatch_once_t once;
+-    dispatch_once(&once, ^{ s = [[self alloc] init]; });
+-    return s;
+-}
+-
+-- (instancetype)init {
+-    if (!(self = [super init])) return nil;
+-    _availability       = VCamHUDAvailabilityUnknown;
+-    _pongToken          = -1;
+-    _pingToken          = -1;
+-    _pendingCompletions = [NSMutableArray array];
+-    _q = dispatch_queue_create("com.yiffysec.vcam.hudbridge", DISPATCH_QUEUE_SERIAL);
+-    return self;
+-}
+-
+-- (void)dealloc {
+-    vcam_notify_cancel(_pongToken);
+-    vcam_notify_cancel(_pingToken);
+-}
+-
+-- (VCamHUDAvailability)availability { return _availability; }
+-
+-- (BOOL)appMustDriveEverything {
+-    return _availability != VCamHUDAvailabilityAvailable;
+-}
+-
+-- (NSString *)statusDescription {
+-    switch (_availability) {
+-        case VCamHUDAvailabilityAvailable:
+-            return nil;
+-        case VCamHUDAvailabilityUnavailable:
 -            return @"The SpringBoard HUD isn't responding, so every control is "
 -                    "being driven from this app instead. Nothing is lost — the "
 -                    "camera override works exactly the same. Use the override "
 -                    "below if you believe the HUD is actually installed.";
-+            return @"Bong bóng chưa phản hồi. Có thể dùng các nút trong ứng dụng để điều chỉnh Vincent Cam hoặc thử bật lại bong bóng.";
-         case VCamHUDAvailabilityUnknown:
-         default:
+-        case VCamHUDAvailabilityUnknown:
+-        default:
 -            return @"Checking whether the SpringBoard HUD is available…";
+-    }
+-}
+-
+-// -- probe ---------------------------------------------------------------
+-- (void)probeWithCompletion:(void (^)(VCamHUDAvailability))completion {
+-    dispatch_async(_q, ^{
+-        if (completion) [_pendingCompletions addObject:[completion copy]];
+-
+-        if (_probeInFlight) return;      // coalesce
+-        _probeInFlight = YES;
+-        _gotPong       = NO;
+-
+-        if (vcam_shm_open() != 0) {
+-            // No shared memory at all: the app still works via the plist, but
+-            // the HUD definitively cannot be talking to us.
+-            [self _resolve:VCamHUDAvailabilityUnavailable];
+-            return;
+-        }
+-
+-        // Register the pong listener before pinging so we cannot miss it.
+-        if (_pongToken < 0) {
+-            __weak typeof(self) weakSelf = self;
+-            _pongToken = vcam_notify_observe(kVCamNotifyHUDPong, _q, ^{
+-                typeof(self) strongSelf = weakSelf;
+-                if (!strongSelf) return;
+-                strongSelf->_gotPong = YES;
+-                [strongSelf _resolve:VCamHUDAvailabilityAvailable];
+-            });
+-        }
+-
+-        // Clear the liveness flag so a stale value cannot be mistaken for a reply.
+-        vcam_shm_set_hud_alive(0, 0);
+-
+-        vcam_notify_post(kVCamNotifyHUDPing);
+-
+-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+-                                     (int64_t)(kVCamHUDProbeTimeout * NSEC_PER_SEC)),
+-                       _q, ^{
+-            if (!_probeInFlight) return;   // already resolved by the pong
+-
+-            // Second chance: the SpringBoard side may have stamped the shared
+-            // state even if the notification was dropped under memory pressure.
+-            VCamSharedState now;
+-            vcam_shm_read(&now);
+-            NSTimeInterval age = CFAbsoluteTimeGetCurrent() - now.hudHeartbeat;
+-            BOOL fresh = (now.hudAlive != 0) && (age >= 0) && (age < kVCamHUDHeartbeatTTL);
+-
+-            [self _resolve:fresh ? VCamHUDAvailabilityAvailable
+-                                 : VCamHUDAvailabilityUnavailable];
+-        });
+-    });
+-}
+-
+-// Must be called on _q.
+-- (void)_resolve:(VCamHUDAvailability)result {
+-    if (!_probeInFlight) return;
+-    _probeInFlight = NO;
+-    _availability  = result;
+-
+-    VCamLogI("HUDBridge: availability resolved = %ld", (long)result);
+-
+-    NSArray *completions = [_pendingCompletions copy];
+-    [_pendingCompletions removeAllObjects];
+-
+-    dispatch_async(dispatch_get_main_queue(), ^{
+-        for (void (^c)(VCamHUDAvailability) in completions) c(result);
+-    });
+-}
+-
+-// -- request visibility --------------------------------------------------
+-- (BOOL)requestHUDVisible:(BOOL)visible {
+-    // Record the intent durably regardless; SpringBoard reads it on next launch.
+-    if (vcam_shm_open() == 0) {
+-        vcam_shm_set_hud_enabled(visible ? 1 : 0);
+-        vcam_notify_post(kVCamNotifyConfigChanged);
+-    }
+-
+-    if (_availability == VCamHUDAvailabilityUnavailable) {
+-        VCamLogI("HUDBridge: requestHUDVisible:%d while HUD unavailable", (int)visible);
+-        return NO;
+-    }
+-
+-    vcam_notify_post(kVCamNotifyToggleHUD);
+-    return YES;
+-}
+-
+-// -- SpringBoard side ----------------------------------------------------
+-- (void)beginRespondingToProbes {
+-    if (_pingToken >= 0) return;
+-    vcam_shm_open();
+-
+-    __weak typeof(self) weakSelf = self;
+-    _pingToken = vcam_notify_observe(kVCamNotifyHUDPing, _q, ^{
+-        typeof(self) strongSelf = weakSelf;
+-        if (!strongSelf) return;
+-        [strongSelf stampHeartbeat];
+-        vcam_notify_post(kVCamNotifyHUDPong);
+-    });
+-
+-    [self stampHeartbeat];
+-    VCamLogI("HUDBridge: now responding to probes");
+-}
+-
+-- (void)stampHeartbeat {
+-    if (vcam_shm_open() != 0) return;
+-    vcam_shm_set_hud_alive(1, CFAbsoluteTimeGetCurrent());
+-}
+-
+-@end
++// VCamHUDBridge.m -- HUD liveness detection and fallback arbitration
++#import "VCamHUDBridge.h"
++#import "VCamTypes.h"
++
++@implementation VCamHUDBridge {
++    VCamHUDAvailability _availability;
++    int                 _pongToken;
++    int                 _pingToken;
++    BOOL                _probeInFlight;
++    BOOL                _gotPong;
++    NSMutableArray     *_pendingCompletions;
++    dispatch_queue_t    _q;
++}
++
+++ (instancetype)shared {
++    static VCamHUDBridge *s;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{ s = [[self alloc] init]; });
++    return s;
++}
++
++- (instancetype)init {
++    if (!(self = [super init])) return nil;
++    _availability       = VCamHUDAvailabilityUnknown;
++    _pongToken          = -1;
++    _pingToken          = -1;
++    _pendingCompletions = [NSMutableArray array];
++    _q = dispatch_queue_create("com.yiffysec.vcam.hudbridge", DISPATCH_QUEUE_SERIAL);
++    return self;
++}
++
++- (void)dealloc {
++    vcam_notify_cancel(_pongToken);
++    vcam_notify_cancel(_pingToken);
++}
++
++- (VCamHUDAvailability)availability { return _availability; }
++
++- (BOOL)appMustDriveEverything {
++    return _availability != VCamHUDAvailabilityAvailable;
++}
++
++- (NSString *)statusDescription {
++    switch (_availability) {
++        case VCamHUDAvailabilityAvailable:
++            return nil;
++        case VCamHUDAvailabilityUnavailable:
++            return @"Bong bóng chưa phản hồi. Có thể dùng các nút trong ứng dụng để điều chỉnh Vincent Cam hoặc thử bật lại bong bóng.";
++        case VCamHUDAvailabilityUnknown:
++        default:
 +            return @"Đang kiểm tra bong bóng trên màn hình chính…";
-     }
- }
- 
++    }
++}
++
++// -- probe ---------------------------------------------------------------
++- (void)probeWithCompletion:(void (^)(VCamHUDAvailability))completion {
++    dispatch_async(_q, ^{
++        if (completion) [_pendingCompletions addObject:[completion copy]];
++
++        if (_probeInFlight) return;      // coalesce
++        _probeInFlight = YES;
++        _gotPong       = NO;
++
++        if (vcam_shm_open() != 0) {
++            // No shared memory at all: the app still works via the plist, but
++            // the HUD definitively cannot be talking to us.
++            [self _resolve:VCamHUDAvailabilityUnavailable];
++            return;
++        }
++
++        // Register the pong listener before pinging so we cannot miss it.
++        if (_pongToken < 0) {
++            __weak typeof(self) weakSelf = self;
++            _pongToken = vcam_notify_observe(kVCamNotifyHUDPong, _q, ^{
++                typeof(self) strongSelf = weakSelf;
++                if (!strongSelf) return;
++                strongSelf->_gotPong = YES;
++                [strongSelf _resolve:VCamHUDAvailabilityAvailable];
++            });
++        }
++
++        // Clear the liveness flag so a stale value cannot be mistaken for a reply.
++        vcam_shm_set_hud_alive(0, 0);
++
++        vcam_notify_post(kVCamNotifyHUDPing);
++
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
++                                     (int64_t)(kVCamHUDProbeTimeout * NSEC_PER_SEC)),
++                       _q, ^{
++            if (!_probeInFlight) return;   // already resolved by the pong
++
++            // Second chance: the SpringBoard side may have stamped the shared
++            // state even if the notification was dropped under memory pressure.
++            VCamSharedState now;
++            vcam_shm_read(&now);
++            NSTimeInterval age = CFAbsoluteTimeGetCurrent() - now.hudHeartbeat;
++            BOOL fresh = (now.hudAlive != 0) && (age >= 0) && (age < kVCamHUDHeartbeatTTL);
++
++            [self _resolve:fresh ? VCamHUDAvailabilityAvailable
++                                 : VCamHUDAvailabilityUnavailable];
++        });
++    });
++}
++
++// Must be called on _q.
++- (void)_resolve:(VCamHUDAvailability)result {
++    if (!_probeInFlight) return;
++    _probeInFlight = NO;
++    _availability  = result;
++
++    VCamLogI("HUDBridge: availability resolved = %ld", (long)result);
++
++    NSArray *completions = [_pendingCompletions copy];
++    [_pendingCompletions removeAllObjects];
++
++    dispatch_async(dispatch_get_main_queue(), ^{
++        for (void (^c)(VCamHUDAvailability) in completions) c(result);
++    });
++}
++
++// -- request visibility --------------------------------------------------
++- (BOOL)requestHUDVisible:(BOOL)visible {
++    // Record the intent durably regardless; SpringBoard reads it on next launch.
++    if (vcam_shm_open() == 0) {
++        vcam_shm_set_hud_enabled(visible ? 1 : 0);
++        vcam_notify_post(kVCamNotifyConfigChanged);
++    }
++
++    if (_availability == VCamHUDAvailabilityUnavailable) {
++        VCamLogI("HUDBridge: requestHUDVisible:%d while HUD unavailable", (int)visible);
++        return NO;
++    }
++
++    vcam_notify_post(kVCamNotifyToggleHUD);
++    return YES;
++}
++
++// -- SpringBoard side ----------------------------------------------------
++- (void)beginRespondingToProbes {
++    if (_pingToken >= 0) return;
++    vcam_shm_open();
++
++    __weak typeof(self) weakSelf = self;
++    _pingToken = vcam_notify_observe(kVCamNotifyHUDPing, _q, ^{
++        typeof(self) strongSelf = weakSelf;
++        if (!strongSelf) return;
++        [strongSelf stampHeartbeat];
++        vcam_notify_post(kVCamNotifyHUDPong);
++    });
++
++    [self stampHeartbeat];
++    VCamLogI("HUDBridge: now responding to probes");
++}
++
++- (void)stampHeartbeat {
++    if (vcam_shm_open() != 0) return;
++    vcam_shm_set_hud_alive(1, CFAbsoluteTimeGetCurrent());
++}
++
++@end
 --- a/Shared/VCamTypes.h
 +++ b/Shared/VCamTypes.h
-@@ -21,6 +21,9 @@
- #define kVCamNotifyToggleHUD      "com.yiffysec.wambamvcam/toggle-hud"
- #define kVCamNotifyHUDPing        "com.yiffysec.wambamvcam/hud-ping"
- #define kVCamNotifyHUDPong        "com.yiffysec.wambamvcam/hud-pong"
+@@ -1,115 +1,118 @@
+-// VCamTypes.h — Compile-time constants, version detection, common macros
+-// No ObjC/C++ dependencies — safe to include from C, ObjC, and Metal shaders.
+-
+-#pragma once
+-#include <stdint.h>
+-#include <os/log.h>
+-#include <os/lock.h>
+-#include <dispatch/dispatch.h>
+-
+-// -- Paths ----------------------------------------------------------------
+-// DO NOT use a bare "/var/mobile/Library/..." path for the shared files. That
+-// is the real path, outside the jailbreak tree, and cameracaptured's sandbox
+-// denies it -- which is what made the daemon silently do nothing on iOS 26
+-// while the HUD (SpringBoard) and the app worked fine. All shared paths are
+-// resolved through libroot in VCamPaths.{h,m}; use VCamConfigPath(),
+-// VCamShmPath(), vcam_shm_path() and friends, never a string literal here.
+-
+-// -- Darwin notification names --------------------------------------------
+-#define kVCamNotifyConfigChanged  "com.yiffysec.wambamvcam/config-changed"
+-#define kVCamNotifyMediaChanged   "com.yiffysec.wambamvcam/media-changed"
+-#define kVCamNotifyToggleHUD      "com.yiffysec.wambamvcam/toggle-hud"
+-#define kVCamNotifyHUDPing        "com.yiffysec.wambamvcam/hud-ping"
+-#define kVCamNotifyHUDPong        "com.yiffysec.wambamvcam/hud-pong"
+-#define kVCamNotifyClientChanged  "com.yiffysec.wambamvcam/client-changed"
+-
+-// ── OS version helpers ─────────────────────────────────────────────────────
+-// Use at runtime; these are not compile-time constants.
+-#ifndef VCAM_IOS_AT_LEAST
+-#  define VCAM_IOS_AT_LEAST(maj, min) \
+-     (__builtin_available(iOS maj.min, *))
+-#endif
+-
+-// ── Logging ───────────────────────────────────────────────────────────────
+-#define kVCamSubsystem  "com.yiffysec.wambamvcam"
+-#define kVCamCategory   "VCam"
+-
+-static inline os_log_t vcam_log(void) {
+-    static os_log_t _log;
+-    static dispatch_once_t _once;
+-    dispatch_once(&_once, ^{ _log = os_log_create(kVCamSubsystem, kVCamCategory); });
+-    return _log;
+-}
+-
+-#define VCamLog(fmt, ...)   os_log(vcam_log(), "[VCam] " fmt, ##__VA_ARGS__)
+-#define VCamLogE(fmt, ...)  os_log_error(vcam_log(), "[VCam][ERR] " fmt, ##__VA_ARGS__)
+-#define VCamLogI(fmt, ...)  os_log_info(vcam_log(), "[VCam][INFO] " fmt, ##__VA_ARGS__)
+-#ifdef DEBUG
+-# define VCamLogD(fmt, ...) os_log_debug(vcam_log(), "[VCam][DBG] " fmt, ##__VA_ARGS__)
+-#else
+-# define VCamLogD(fmt, ...) do {} while(0)
+-#endif
+-
+-// ── Process names ─────────────────────────────────────────────────────────
+-#define kVCamProcessCameraCaptured  "cameracaptured"   // iOS 18+
+-#define kVCamProcessMediaServerd    "mediaserverd"     // iOS ≤ 17
+-#define kVCamProcessSpringBoard     "SpringBoard"
+-#define kVCamProcessCompanionApp    "WamBamVCam"
+-
+-// ── Pixel format FourCC values ────────────────────────────────────────────
+-// 420v = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange (video sinks)
+-#define kVCamFmt420v   ((uint32_t)0x34323076u)  // '420v'
+-// BGRA = kCVPixelFormatType_32BGRA (still / photo sinks)
+-#define kVCamFmtBGRA   ((uint32_t)0x42475241u)  // 'BGRA'
+-
+-// ── BWNode FourCC media type ───────────────────────────────────────────────
+-// CRITICAL: passed as OSType (uint32) NOT as an Objective-C object.
+-// Hooking initWithInputMediaType: with an id parameter causes retain of an
+-// integer → crash → boot-loop. Must cast to (uint32_t) or (OSType).
+-#define kVCamMediaTypeVideo ((uint32_t)0x76696465u)  // 'vide'
+-#define kVCamMediaTypeAudio ((uint32_t)0x736F756Eu)  // 'soun'
+-
+-// ── Frame engine constants ────────────────────────────────────────────────
+-#define kVCamTargetFPS          30
+-#define kVCamFrameInterval      (1.0 / kVCamTargetFPS)
+-#define kVCamFramePoolMaxSize   3     // max outstanding CVPixelBuffers; jetsam guard
+-#define kVCamPollIntervalSec    0.5   // config-plist poll fallback
+-
+-// ── IOSurface rotation pool ───────────────────────────────────────────────
+-#define kVCamSurfacePoolSlots   3     // triple-buffering for zero-copy XPC
+-
+-// ── Preference / config keys ──────────────────────────────────────────────
+-#define kVCamPrefEnabled        "enabled"
+-#define kVCamPrefSourcePath     "sourcePath"
+-#define kVCamPrefSourceType     "sourceType"
+-#define kVCamPrefFitMode        "fitMode"
+-#define kVCamPrefRotation       "rotation"
+-#define kVCamPrefMirrorH        "mirrorH"
+-#define kVCamPrefMirrorV        "mirrorV"
+-#define kVCamPrefUseRealAudio   "useRealAudio"   // legacy; migrated to audioMode
+-#define kVCamPrefAudioMode      "audioMode"
+-#define kVCamPrefAudioMuted     "audioMuted"
+-#define kVCamPrefHUDEnabled     "hudEnabled"
+-#define kVCamPrefPerAppEnabled  "perAppEnabled"
+-#define kVCamPrefPerAppList     "perAppList"
+-#define kVCamPrefZoom           "zoom"
+-#define kVCamPrefPanX           "panX"
+-#define kVCamPrefPanY           "panY"
+-#define kVCamPrefPaused         "paused"
+-#define kVCamPrefAudioPath      "audioPath"
+-#define kVCamPrefCameraScope    "cameraScope"    // which camera the vcam replaces
+-#define kVCamPrefAdvancedHooks  "advancedHooks"  // audio + movie-recording hooks
+-#define kVCamPrefHUDPosition    "hudPosition"    // "topLeft"|"topRight"|"bottomLeft"|"bottomRight"
+-#define kVCamPrefHUDOpacity     "hudOpacity"     // 0.0…1.0
+-
+-// ── Default values ────────────────────────────────────────────────────────
+-#define kVCamDefaultEnabled     0
+-#define kVCamDefaultFitMode     0    // VCamFitFill
+-#define kVCamDefaultRotation    0
+-#define kVCamDefaultMirrorH     0
+-#define kVCamDefaultZoom        1.0f
+-#define kVCamDefaultHUDOpacity  0.85f
+-
+-// ── Misc helpers ──────────────────────────────────────────────────────────
+-#define VCAM_UNUSED(x) ((void)(x))
+-#define VCAM_ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
++// VCamTypes.h — Compile-time constants, version detection, common macros
++// No ObjC/C++ dependencies — safe to include from C, ObjC, and Metal shaders.
++
++#pragma once
++#include <stdint.h>
++#include <os/log.h>
++#include <os/lock.h>
++#include <dispatch/dispatch.h>
++
++// -- Paths ----------------------------------------------------------------
++// DO NOT use a bare "/var/mobile/Library/..." path for the shared files. That
++// is the real path, outside the jailbreak tree, and cameracaptured's sandbox
++// denies it -- which is what made the daemon silently do nothing on iOS 26
++// while the HUD (SpringBoard) and the app worked fine. All shared paths are
++// resolved through libroot in VCamPaths.{h,m}; use VCamConfigPath(),
++// VCamShmPath(), vcam_shm_path() and friends, never a string literal here.
++
++// -- Darwin notification names --------------------------------------------
++#define kVCamNotifyConfigChanged  "com.yiffysec.wambamvcam/config-changed"
++#define kVCamNotifyMediaChanged   "com.yiffysec.wambamvcam/media-changed"
++#define kVCamNotifyToggleHUD      "com.yiffysec.wambamvcam/toggle-hud"
++#define kVCamNotifyHUDPing        "com.yiffysec.wambamvcam/hud-ping"
++#define kVCamNotifyHUDPong        "com.yiffysec.wambamvcam/hud-pong"
 +#define kVCamChoosePhotoURL       "wambamvcam://choose-photo"
 +#define kVCamPhotoReturnPrefix   "com.yiffysec.wambamvcam/photo-return."
 +#define kVCamCompanionBundleID   "com.yiffysec.wambamvcam.app"
- #define kVCamNotifyClientChanged  "com.yiffysec.wambamvcam/client-changed"
- 
- // ── OS version helpers ─────────────────────────────────────────────────────
++#define kVCamNotifyClientChanged  "com.yiffysec.wambamvcam/client-changed"
++
++// ── OS version helpers ─────────────────────────────────────────────────────
++// Use at runtime; these are not compile-time constants.
++#ifndef VCAM_IOS_AT_LEAST
++#  define VCAM_IOS_AT_LEAST(maj, min) \
++     (__builtin_available(iOS maj.min, *))
++#endif
++
++// ── Logging ───────────────────────────────────────────────────────────────
++#define kVCamSubsystem  "com.yiffysec.wambamvcam"
++#define kVCamCategory   "VCam"
++
++static inline os_log_t vcam_log(void) {
++    static os_log_t _log;
++    static dispatch_once_t _once;
++    dispatch_once(&_once, ^{ _log = os_log_create(kVCamSubsystem, kVCamCategory); });
++    return _log;
++}
++
++#define VCamLog(fmt, ...)   os_log(vcam_log(), "[VCam] " fmt, ##__VA_ARGS__)
++#define VCamLogE(fmt, ...)  os_log_error(vcam_log(), "[VCam][ERR] " fmt, ##__VA_ARGS__)
++#define VCamLogI(fmt, ...)  os_log_info(vcam_log(), "[VCam][INFO] " fmt, ##__VA_ARGS__)
++#ifdef DEBUG
++# define VCamLogD(fmt, ...) os_log_debug(vcam_log(), "[VCam][DBG] " fmt, ##__VA_ARGS__)
++#else
++# define VCamLogD(fmt, ...) do {} while(0)
++#endif
++
++// ── Process names ─────────────────────────────────────────────────────────
++#define kVCamProcessCameraCaptured  "cameracaptured"   // iOS 18+
++#define kVCamProcessMediaServerd    "mediaserverd"     // iOS ≤ 17
++#define kVCamProcessSpringBoard     "SpringBoard"
++#define kVCamProcessCompanionApp    "WamBamVCam"
++
++// ── Pixel format FourCC values ────────────────────────────────────────────
++// 420v = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange (video sinks)
++#define kVCamFmt420v   ((uint32_t)0x34323076u)  // '420v'
++// BGRA = kCVPixelFormatType_32BGRA (still / photo sinks)
++#define kVCamFmtBGRA   ((uint32_t)0x42475241u)  // 'BGRA'
++
++// ── BWNode FourCC media type ───────────────────────────────────────────────
++// CRITICAL: passed as OSType (uint32) NOT as an Objective-C object.
++// Hooking initWithInputMediaType: with an id parameter causes retain of an
++// integer → crash → boot-loop. Must cast to (uint32_t) or (OSType).
++#define kVCamMediaTypeVideo ((uint32_t)0x76696465u)  // 'vide'
++#define kVCamMediaTypeAudio ((uint32_t)0x736F756Eu)  // 'soun'
++
++// ── Frame engine constants ────────────────────────────────────────────────
++#define kVCamTargetFPS          30
++#define kVCamFrameInterval      (1.0 / kVCamTargetFPS)
++#define kVCamFramePoolMaxSize   3     // max outstanding CVPixelBuffers; jetsam guard
++#define kVCamPollIntervalSec    0.5   // config-plist poll fallback
++
++// ── IOSurface rotation pool ───────────────────────────────────────────────
++#define kVCamSurfacePoolSlots   3     // triple-buffering for zero-copy XPC
++
++// ── Preference / config keys ──────────────────────────────────────────────
++#define kVCamPrefEnabled        "enabled"
++#define kVCamPrefSourcePath     "sourcePath"
++#define kVCamPrefSourceType     "sourceType"
++#define kVCamPrefFitMode        "fitMode"
++#define kVCamPrefRotation       "rotation"
++#define kVCamPrefMirrorH        "mirrorH"
++#define kVCamPrefMirrorV        "mirrorV"
++#define kVCamPrefUseRealAudio   "useRealAudio"   // legacy; migrated to audioMode
++#define kVCamPrefAudioMode      "audioMode"
++#define kVCamPrefAudioMuted     "audioMuted"
++#define kVCamPrefHUDEnabled     "hudEnabled"
++#define kVCamPrefPerAppEnabled  "perAppEnabled"
++#define kVCamPrefPerAppList     "perAppList"
++#define kVCamPrefZoom           "zoom"
++#define kVCamPrefPanX           "panX"
++#define kVCamPrefPanY           "panY"
++#define kVCamPrefPaused         "paused"
++#define kVCamPrefAudioPath      "audioPath"
++#define kVCamPrefCameraScope    "cameraScope"    // which camera the vcam replaces
++#define kVCamPrefAdvancedHooks  "advancedHooks"  // audio + movie-recording hooks
++#define kVCamPrefHUDPosition    "hudPosition"    // "topLeft"|"topRight"|"bottomLeft"|"bottomRight"
++#define kVCamPrefHUDOpacity     "hudOpacity"     // 0.0…1.0
++
++// ── Default values ────────────────────────────────────────────────────────
++#define kVCamDefaultEnabled     0
++#define kVCamDefaultFitMode     0    // VCamFitFill
++#define kVCamDefaultRotation    0
++#define kVCamDefaultMirrorH     0
++#define kVCamDefaultZoom        1.0f
++#define kVCamDefaultHUDOpacity  0.85f
++
++// ── Misc helpers ──────────────────────────────────────────────────────────
++#define VCAM_UNUSED(x) ((void)(x))
++#define VCAM_ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 --- a/VCamSpringBoard/VCamSpringBoard.x
 +++ b/VCamSpringBoard/VCamSpringBoard.x
-@@ -1,10 +1,7 @@
+@@ -1,114 +1,111 @@
 -// VCamSpringBoard.x -- Floating HUD overlay on the home and lock screens
-+// VCamSpringBoard.x -- Floating Framing bubble on the Home Screen
- //
+-//
 -// The HUD here floats over SpringBoard itself. Floating over a foreground APP is
 -// the in-app overlay's job (VCamClient), because a SpringBoard window is
 -// composited beneath an app's own scene on modern iOS. The pill, its controls
 -// and all of its behaviour live in the shared VCamFloatingHUD; this file is just
 -// the SpringBoard-side lifecycle around it.
+-//
+-// The HUD is strictly optional. If this dylib never loads -- some roothide setups
+-// do not inject into SpringBoard, the user removed the component, or the window
+-// fails to attach -- the app detects the silence (VCamHUDBridge) and takes over,
+-// so no capability is lost.
+-
+-#import <UIKit/UIKit.h>
+-#import <Foundation/Foundation.h>
+-
+-#import "../Shared/VCamSharedState.h"
+-#import "../Shared/VCamConfig.h"
+-#import "../Shared/VCamHUDBridge.h"
+-#import "../Shared/VCamFloatingHUD.h"
+-#import "../Shared/VCamTypes.h"
+-
+-static dispatch_source_t gHeartbeatTimer = nil;   // lives as long as SpringBoard
+-
+-// -- Bootstrap ------------------------------------------------------------
+-static void vcam_springboard_bootstrap(void) {
+-    static BOOL done = NO;
+-    if (done) return;
+-    done = YES;
+-
+-    vcam_shm_open();
+-    [[VCamConfig shared] load];
+-
+-    // Start answering liveness probes immediately -- before the window even
+-    // exists -- so the app learns the HUD component is installed even if the
+-    // window is currently hidden or suppressed.
+-    [[VCamHUDBridge shared] beginRespondingToProbes];
+-
+-    vcam_notify_observe(kVCamNotifyConfigChanged, dispatch_get_main_queue(), ^{
+-        [[VCamConfig shared] reload];
+-        [[VCamFloatingHUD shared] refresh];
+-    });
+-
+-    vcam_notify_observe(kVCamNotifyToggleHUD, dispatch_get_main_queue(), ^{
+-        [[VCamConfig shared] reload];
+-        [[VCamFloatingHUD shared] presentInScene:nil];   // creates or refreshes
+-    });
+-
+-    // Re-stamp the heartbeat periodically so a probe that loses its notification
+-    // can still fall back on a fresh timestamp. Stored in a static because under
+-    // ARC a dispatch source held only in a local is released when the scope ends,
+-    // which would cancel the timer before it ever fires.
+-    gHeartbeatTimer =
+-        dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+-                               dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+-    dispatch_source_set_timer(gHeartbeatTimer, dispatch_time(DISPATCH_TIME_NOW, 0),
+-                               3ull * NSEC_PER_SEC, NSEC_PER_SEC);
+-    dispatch_source_set_event_handler(gHeartbeatTimer, ^{
+-        [[VCamHUDBridge shared] stampHeartbeat];
+-    });
+-    dispatch_resume(gHeartbeatTimer);
+-
+-    VCamSharedState st;
+-    vcam_shm_read(&st);
+-    if (st.hudEnabled) [[VCamFloatingHUD shared] presentInScene:nil];
+-
+-    VCamLogI("VCamHUD: SpringBoard bootstrap complete (hudEnabled=%d)",
+-             (int)st.hudEnabled);
+-}
+-
+-// -- SpringBoard hooks ----------------------------------------------------
+-%hook SpringBoard
+-
+-- (void)applicationDidFinishLaunching:(id)application {
+-    %orig;
+-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+-                   dispatch_get_main_queue(), ^{
+-        @try {
+-            vcam_springboard_bootstrap();
+-        } @catch (NSException *ex) {
+-            VCamLogE("VCamHUD: bootstrap threw %{public}@ -- app-side controls "
+-                     "remain fully functional", ex.reason);
+-        }
+-    });
+-}
+-
+-%end
+-
+-// Keep the HUD out of the way of the app switcher.
+-%hook SBAppSwitcherViewController
+-
+-- (void)viewWillAppear:(BOOL)animated {
+-    %orig;
+-    [[VCamFloatingHUD shared] setSuppressed:YES];
+-}
+-
+-- (void)viewWillDisappear:(BOOL)animated {
+-    %orig;
+-    [[VCamFloatingHUD shared] setSuppressed:NO];
+-}
+-
+-%end
+-
+-// ...and off the lock screen.
+-%hook SBLockScreenManager
+-
+-- (void)_setUILocked:(BOOL)locked {
+-    %orig;
+-    dispatch_async(dispatch_get_main_queue(), ^{
+-        [[VCamFloatingHUD shared] setSuppressed:locked];
+-    });
+-}
+-
+-%end
++// VCamSpringBoard.x -- Floating Framing bubble on the Home Screen
++//
 +// VCamFloatingHUD owns the bubble and its controls. This file handles the
 +// SpringBoard lifecycle and keeps the bubble off the lock screen and switcher.
- //
- // The HUD is strictly optional. If this dylib never loads -- some roothide setups
- // do not inject into SpringBoard, the user removed the component, or the window
++//
++// The HUD is strictly optional. If this dylib never loads -- some roothide setups
++// do not inject into SpringBoard, the user removed the component, or the window
++// fails to attach -- the app detects the silence (VCamHUDBridge) and takes over,
++// so no capability is lost.
++
++#import <UIKit/UIKit.h>
++#import <Foundation/Foundation.h>
++
++#import "../Shared/VCamSharedState.h"
++#import "../Shared/VCamConfig.h"
++#import "../Shared/VCamHUDBridge.h"
++#import "../Shared/VCamFloatingHUD.h"
++#import "../Shared/VCamTypes.h"
++
++static dispatch_source_t gHeartbeatTimer = nil;   // lives as long as SpringBoard
++
++// -- Bootstrap ------------------------------------------------------------
++static void vcam_springboard_bootstrap(void) {
++    static BOOL done = NO;
++    if (done) return;
++    done = YES;
++
++    vcam_shm_open();
++    [[VCamConfig shared] load];
++
++    // Start answering liveness probes immediately -- before the window even
++    // exists -- so the app learns the HUD component is installed even if the
++    // window is currently hidden or suppressed.
++    [[VCamHUDBridge shared] beginRespondingToProbes];
++
++    vcam_notify_observe(kVCamNotifyConfigChanged, dispatch_get_main_queue(), ^{
++        [[VCamConfig shared] reload];
++        [[VCamFloatingHUD shared] refresh];
++    });
++
++    vcam_notify_observe(kVCamNotifyToggleHUD, dispatch_get_main_queue(), ^{
++        [[VCamConfig shared] reload];
++        [[VCamFloatingHUD shared] presentInScene:nil];   // creates or refreshes
++    });
++
++    // Re-stamp the heartbeat periodically so a probe that loses its notification
++    // can still fall back on a fresh timestamp. Stored in a static because under
++    // ARC a dispatch source held only in a local is released when the scope ends,
++    // which would cancel the timer before it ever fires.
++    gHeartbeatTimer =
++        dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
++                               dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
++    dispatch_source_set_timer(gHeartbeatTimer, dispatch_time(DISPATCH_TIME_NOW, 0),
++                               3ull * NSEC_PER_SEC, NSEC_PER_SEC);
++    dispatch_source_set_event_handler(gHeartbeatTimer, ^{
++        [[VCamHUDBridge shared] stampHeartbeat];
++    });
++    dispatch_resume(gHeartbeatTimer);
++
++    VCamSharedState st;
++    vcam_shm_read(&st);
++    if (st.hudEnabled) [[VCamFloatingHUD shared] presentInScene:nil];
++
++    VCamLogI("VCamHUD: SpringBoard bootstrap complete (hudEnabled=%d)",
++             (int)st.hudEnabled);
++}
++
++// -- SpringBoard hooks ----------------------------------------------------
++%hook SpringBoard
++
++- (void)applicationDidFinishLaunching:(id)application {
++    %orig;
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
++                   dispatch_get_main_queue(), ^{
++        @try {
++            vcam_springboard_bootstrap();
++        } @catch (NSException *ex) {
++            VCamLogE("VCamHUD: bootstrap threw %{public}@ -- app-side controls "
++                     "remain fully functional", ex.reason);
++        }
++    });
++}
++
++%end
++
++// Keep the HUD out of the way of the app switcher.
++%hook SBAppSwitcherViewController
++
++- (void)viewWillAppear:(BOOL)animated {
++    %orig;
++    [[VCamFloatingHUD shared] setSuppressed:YES];
++}
++
++- (void)viewWillDisappear:(BOOL)animated {
++    %orig;
++    [[VCamFloatingHUD shared] setSuppressed:NO];
++}
++
++%end
++
++// ...and off the lock screen.
++%hook SBLockScreenManager
++
++- (void)_setUILocked:(BOOL)locked {
++    %orig;
++    dispatch_async(dispatch_get_main_queue(), ^{
++        [[VCamFloatingHUD shared] setSuppressed:locked];
++    });
++}
++
++%end
 --- a/VCamApp/AppDelegate.m
 +++ b/VCamApp/AppDelegate.m
-@@ -5,7 +5,14 @@
- #import "../Shared/VCamPaths.h"
- #import "VCamMainViewController.h"
- 
+@@ -1,40 +1,169 @@
+-// AppDelegate.m — Minimal app delegate for WamBamVCam companion app
+-#import "AppDelegate.h"
+-#import "../Shared/VCamSharedState.h"
+-#import "../Shared/VCamTypes.h"
+-#import "../Shared/VCamPaths.h"
+-#import "VCamMainViewController.h"
+-
 -@implementation AppDelegate
+-
+-- (BOOL)application:(UIApplication *)application
+-    didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
+-
+-    // Open shared memory — if this fails, everything falls back to plist-only mode
+-    if (vcam_shm_open() != 0) {
+-        VCamLogE("AppDelegate: shared memory unavailable — using plist fallback");
+-    }
+-
+-    // Ensure the library directory exists, under the jailbreak root and
+-    // world-accessible so the camera daemon (a different user) can reach it too.
+-    NSString *dir = VCamLibraryDir();
+-    [[NSFileManager defaultManager]
+-        createDirectoryAtPath:dir
+-  withIntermediateDirectories:YES
+-                   attributes:@{ NSFilePosixPermissions: @(0777) }
+-                        error:nil];
+-    [[NSFileManager defaultManager]
+-        setAttributes:@{ NSFilePosixPermissions: @(0777) }
+-         ofItemAtPath:dir error:nil];
+-
+-    self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+-    self.window.rootViewController =
+-        [[UINavigationController alloc]
+-            initWithRootViewController:[[VCamMainViewController alloc] init]];
+-    self.window.backgroundColor = [UIColor systemBackgroundColor];
+-    [self.window makeKeyAndVisible];
+-
+-    return YES;
+-}
+-
+-@end
++// AppDelegate.m — Minimal app delegate for WamBamVCam companion app
++#import "AppDelegate.h"
++#import "../Shared/VCamSharedState.h"
++#import "../Shared/VCamTypes.h"
++#import "../Shared/VCamPaths.h"
++#import "VCamMainViewController.h"
++
 +@implementation AppDelegate {
 +    BOOL _photoPickerRequested;
 +    NSString *_photoReturnToken;
@@ -970,30 +2386,40 @@
 +    UIViewController *_pickerHost;
 +    BOOL _photoPickerInProgress;
 +}
- 
- - (BOOL)application:(UIApplication *)application
-     didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
-@@ -27,14 +34,136 @@
-         setAttributes:@{ NSFilePosixPermissions: @(0777) }
-          ofItemAtPath:dir error:nil];
- 
++
++- (BOOL)application:(UIApplication *)application
++    didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
++
++    // Open shared memory — if this fails, everything falls back to plist-only mode
++    if (vcam_shm_open() != 0) {
++        VCamLogE("AppDelegate: shared memory unavailable — using plist fallback");
++    }
++
++    // Ensure the library directory exists, under the jailbreak root and
++    // world-accessible so the camera daemon (a different user) can reach it too.
++    NSString *dir = VCamLibraryDir();
++    [[NSFileManager defaultManager]
++        createDirectoryAtPath:dir
++  withIntermediateDirectories:YES
++                   attributes:@{ NSFilePosixPermissions: @(0777) }
++                        error:nil];
++    [[NSFileManager defaultManager]
++        setAttributes:@{ NSFilePosixPermissions: @(0777) }
++         ofItemAtPath:dir error:nil];
++
 +    _mainController = [[VCamMainViewController alloc] init];
-     self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
--    self.window.rootViewController =
--        [[UINavigationController alloc]
--            initWithRootViewController:[[VCamMainViewController alloc] init]];
--    self.window.backgroundColor = [UIColor systemBackgroundColor];
++    self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
 +    self.window.backgroundColor = UIColor.systemBackgroundColor;
 +    [self showPickerHost];
 +
 +    NSURL *initialURL = launchOptions[UIApplicationLaunchOptionsURLKey];
 +    if (initialURL) [self queuePhotoRequestForURL:initialURL];
 +
-     [self.window makeKeyAndVisible];
- 
-     return YES;
- }
- 
++    [self.window makeKeyAndVisible];
++
++    return YES;
++}
++
 +- (BOOL)application:(UIApplication *)application
 +             openURL:(NSURL *)url
 +             options:(NSDictionary<UIApplicationOpenURLOptionsKey, id> *)options {
@@ -1113,17 +2539,70 @@
 +    });
 +}
 +
- @end
++@end
 --- a/VCamApp/Resources/Info.plist
 +++ b/VCamApp/Resources/Info.plist
-@@ -4,17 +4,34 @@
- <plist version="1.0">
- <dict>
-     <key>CFBundleDevelopmentRegion</key>
+@@ -1,52 +1,69 @@
+-<?xml version="1.0" encoding="UTF-8"?>
+-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+-    "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+-<plist version="1.0">
+-<dict>
+-    <key>CFBundleDevelopmentRegion</key>
 -    <string>en</string>
-+    <string>vi</string>
-     <key>CFBundleDisplayName</key>
+-    <key>CFBundleDisplayName</key>
 -    <string>Wam Bam VCam</string>
+-    <key>CFBundleExecutable</key>
+-    <string>WamBamVCam</string>
+-    <key>CFBundleIdentifier</key>
+-    <string>com.yiffysec.wambamvcam.app</string>
+-    <key>CFBundleInfoDictionaryVersion</key>
+-    <string>6.0</string>
+-    <key>CFBundleName</key>
+-    <string>WamBamVCam</string>
+-    <key>CFBundlePackageType</key>
+-    <string>APPL</string>
+-    <key>CFBundleShortVersionString</key>
+-    <string>1.0.0</string>
+-    <key>CFBundleVersion</key>
+-    <string>1.0.0</string>
+-    <key>LSRequiresIPhoneOS</key>
+-    <true/>
+-    <key>MinimumOSVersion</key>
+-    <string>15.0</string>
+-    <key>UIApplicationSupportsIndirectInputEvents</key>
+-    <true/>
+-    <key>UILaunchScreen</key>
+-    <dict/>
+-    <key>UIRequiredDeviceCapabilities</key>
+-    <array>
+-        <string>arm64</string>
+-    </array>
+-    <key>UISupportedInterfaceOrientations</key>
+-    <array>
+-        <string>UIInterfaceOrientationPortrait</string>
+-        <string>UIInterfaceOrientationLandscapeLeft</string>
+-        <string>UIInterfaceOrientationLandscapeRight</string>
+-    </array>
+-    <key>UIUserInterfaceStyle</key>
+-    <string>Automatic</string>
+-
+-    <key>NSPhotoLibraryUsageDescription</key>
+-    <string>Wam Bam VCam needs access to your photo library so you can pick the video or image the virtual camera will broadcast.</string>
+-    <key>NSCameraUsageDescription</key>
+-    <string>Wam Bam VCam uses the camera to preview what apps will receive.</string>
+-    <key>NSMicrophoneUsageDescription</key>
+-    <string>Wam Bam VCam uses the microphone to preview audio pass-through.</string>
+-</dict>
+-</plist>
++<?xml version="1.0" encoding="UTF-8"?>
++<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
++    "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
++<plist version="1.0">
++<dict>
++    <key>CFBundleDevelopmentRegion</key>
++    <string>vi</string>
++    <key>CFBundleDisplayName</key>
 +    <string>Vincent Cam</string>
 +    <key>CFBundleIcons</key>
 +    <dict>
@@ -1133,10 +2612,10 @@
 +            <array><string>VincentAppIcon</string></array>
 +        </dict>
 +    </dict>
-     <key>CFBundleExecutable</key>
-     <string>WamBamVCam</string>
-     <key>CFBundleIdentifier</key>
-     <string>com.yiffysec.wambamvcam.app</string>
++    <key>CFBundleExecutable</key>
++    <string>WamBamVCam</string>
++    <key>CFBundleIdentifier</key>
++    <string>com.yiffysec.wambamvcam.app</string>
 +    <key>CFBundleURLTypes</key>
 +    <array>
 +        <dict>
@@ -1146,38 +2625,73 @@
 +            <array><string>wambamvcam</string></array>
 +        </dict>
 +    </array>
-     <key>CFBundleInfoDictionaryVersion</key>
-     <string>6.0</string>
-     <key>CFBundleName</key>
--    <string>WamBamVCam</string>
++    <key>CFBundleInfoDictionaryVersion</key>
++    <string>6.0</string>
++    <key>CFBundleName</key>
 +    <string>Vincent Cam</string>
-     <key>CFBundlePackageType</key>
-     <string>APPL</string>
-     <key>CFBundleShortVersionString</key>
-@@ -43,10 +60,10 @@
-     <string>Automatic</string>
- 
-     <key>NSPhotoLibraryUsageDescription</key>
--    <string>Wam Bam VCam needs access to your photo library so you can pick the video or image the virtual camera will broadcast.</string>
++    <key>CFBundlePackageType</key>
++    <string>APPL</string>
++    <key>CFBundleShortVersionString</key>
++    <string>1.0.0</string>
++    <key>CFBundleVersion</key>
++    <string>1.0.0</string>
++    <key>LSRequiresIPhoneOS</key>
++    <true/>
++    <key>MinimumOSVersion</key>
++    <string>15.0</string>
++    <key>UIApplicationSupportsIndirectInputEvents</key>
++    <true/>
++    <key>UILaunchScreen</key>
++    <dict/>
++    <key>UIRequiredDeviceCapabilities</key>
++    <array>
++        <string>arm64</string>
++    </array>
++    <key>UISupportedInterfaceOrientations</key>
++    <array>
++        <string>UIInterfaceOrientationPortrait</string>
++        <string>UIInterfaceOrientationLandscapeLeft</string>
++        <string>UIInterfaceOrientationLandscapeRight</string>
++    </array>
++    <key>UIUserInterfaceStyle</key>
++    <string>Automatic</string>
++
++    <key>NSPhotoLibraryUsageDescription</key>
 +    <string>Cho phép Vincent Cam truy cập thư viện ảnh để chọn ảnh hoặc video cho camera ảo.</string>
-     <key>NSCameraUsageDescription</key>
--    <string>Wam Bam VCam uses the camera to preview what apps will receive.</string>
++    <key>NSCameraUsageDescription</key>
 +    <string>Cho phép Vincent Cam dùng camera để xem trước hình ảnh.</string>
-     <key>NSMicrophoneUsageDescription</key>
--    <string>Wam Bam VCam uses the microphone to preview audio pass-through.</string>
++    <key>NSMicrophoneUsageDescription</key>
 +    <string>Cho phép Vincent Cam dùng micro để kiểm tra âm thanh.</string>
- </dict>
- </plist>
++</dict>
++</plist>
 --- a/VCamApp/VCamMainViewController.h
 +++ b/VCamApp/VCamMainViewController.h
-@@ -8,4 +8,7 @@
- /// or unresponsive every capability remains reachable here, and a banner plus
- /// a manual override toggle explain the situation.
- @interface VCamMainViewController : UITableViewController
+@@ -1,11 +1,14 @@
+-#pragma once
+-#import <UIKit/UIKit.h>
+-
+-/// The companion app's root control surface.
+-///
+-/// This view controller is the authoritative UI for the whole tweak. The
+-/// SpringBoard HUD is a shortcut layered on top of it; if the HUD is missing
+-/// or unresponsive every capability remains reachable here, and a banner plus
+-/// a manual override toggle explain the situation.
+-@interface VCamMainViewController : UITableViewController
+-@end
++#pragma once
++#import <UIKit/UIKit.h>
++
++/// The companion app's root control surface.
++///
++/// This view controller is the authoritative UI for the whole tweak. The
++/// SpringBoard HUD is a shortcut layered on top of it; if the HUD is missing
++/// or unresponsive every capability remains reachable here, and a banner plus
++/// a manual override toggle explain the situation.
++@interface VCamMainViewController : UITableViewController
 +- (BOOL)presentPhotoPickerWithReturnToken:(nullable NSString *)token
 +                                   from:(UIViewController * _Nonnull)presenter
 +                             completion:(void (^ _Nonnull)(NSString * _Nullable errorText))completion;
- @end
++@end
 --- a/VCamApp/VCamMainViewController.m
 +++ b/VCamApp/VCamMainViewController.m
 @@ -12,6 +12,7 @@
@@ -1280,7 +2794,7 @@
          }
                          action:^{
              [weakSelf.navigationController
-@@ -344,84 +348,74 @@
+@@ -344,84 +348,90 @@
  
      // ---- Media --------------------------------------------------------
      NSString *mediaFooter =
@@ -1374,6 +2888,22 @@
                         get:^float { return cfg.panY; }
                         set:^(float v) { cfg.panY = v; }],
 -        [VCamRow buttonRow:@"Reset Framing"
++        [VCamRow switchRow:@"Đảo mũi tên ngang HUD"
++                  subtitle:@"Trái và phải"
++                       get:^BOOL { return [cfg boolForKey:VCamHUDReverseHorizontalKey defaultValue:NO]; }
++                       set:^(BOOL v) {
++                           [cfg reload];
++                           [cfg setObject:@(v) forKey:VCamHUDReverseHorizontalKey];
++                           [cfg commit];
++                       }],
++        [VCamRow switchRow:@"Đảo mũi tên dọc HUD"
++                  subtitle:@"Lên và xuống"
++                       get:^BOOL { return [cfg boolForKey:VCamHUDReverseVerticalKey defaultValue:NO]; }
++                       set:^(BOOL v) {
++                           [cfg reload];
++                           [cfg setObject:@(v) forKey:VCamHUDReverseVerticalKey];
++                           [cfg commit];
++                       }],
 +        [VCamRow buttonRow:@"Đặt lại khung"
                 destructive:NO
                      action:^{
@@ -1388,7 +2918,7 @@
                          [weakSelf rebuildSections];
                      }],
      ]]];
-@@ -429,27 +423,23 @@
+@@ -429,27 +439,23 @@
      // ---- Camera -------------------------------------------------------
      [s addObject:[VCamSection
          header:@"Camera"
@@ -1423,7 +2953,7 @@
                       values:@[@(VCamAudioNone), @(VCamAudioVideo),
                                @(VCamAudioMicrophone), @(VCamAudioCustom)]
                          get:^NSInteger { return cfg.audioMode; }
-@@ -462,8 +452,8 @@
+@@ -462,8 +468,8 @@
      // mute button.
      if (cfg.audioMode == VCamAudioMicrophone) {
          [audioRows addObject:
@@ -1434,7 +2964,7 @@
                             get:^BOOL { return cfg.audioMuted; }
                             set:^(BOOL v) { cfg.audioMuted = v; }]];
      }
-@@ -471,10 +461,10 @@
+@@ -471,10 +477,10 @@
      // The custom file only matters in Custom mode.
      if (cfg.audioMode == VCamAudioCustom) {
          [audioRows addObject:
@@ -1447,7 +2977,7 @@
              }
                              action:^{ [weakSelf presentDocumentPickerForAudio:YES]; }]];
      }
-@@ -482,33 +472,30 @@
+@@ -482,33 +488,30 @@
      NSString *audioFooter;
      switch (cfg.audioMode) {
          case VCamAudioNone:
@@ -1494,7 +3024,7 @@
          }
                          action:^{
              VCamPerAppViewController *vc = [[VCamPerAppViewController alloc] init];
-@@ -520,36 +507,33 @@
+@@ -520,36 +523,33 @@
      NSString *hudFooter;
      switch (hud.availability) {
          case VCamHUDAvailabilityAvailable:
@@ -1542,7 +3072,7 @@
                 destructive:NO
                      action:^{ [weakSelf probeHUD]; }],
      ]]];
-@@ -557,22 +541,20 @@
+@@ -557,22 +557,20 @@
      // ---- Safety -------------------------------------------------------
      BOOL killed = vcam_bootguard_is_killed();
      [s addObject:[VCamSection
@@ -1571,7 +3101,7 @@
                 destructive:YES
                      action:^{ [weakSelf confirmRestartDaemon]; }],
      ]]];
-@@ -583,11 +565,29 @@
+@@ -583,11 +581,29 @@
  
  // -- Media import --------------------------------------------------------
  - (void)presentMediaPicker {
@@ -1604,7 +3134,7 @@
      if (@available(iOS 15.0, *)) {
          conf.preferredAssetRepresentationMode =
              PHPickerConfigurationAssetRepresentationModeCurrent;
-@@ -596,7 +596,9 @@
+@@ -596,7 +612,9 @@
      PHPickerViewController *picker =
          [[PHPickerViewController alloc] initWithConfiguration:conf];
      picker.delegate = self;
@@ -1615,7 +3145,7 @@
  }
  
  - (void)picker:(PHPickerViewController *)picker
-@@ -609,15 +611,30 @@
+@@ -609,15 +627,30 @@
      // removes the race entirely.
      __weak typeof(self) weakSelf = self;
      NSArray<PHPickerResult *> *picked = results;
@@ -1651,7 +3181,7 @@
      }];
  }
  
-@@ -627,9 +644,11 @@
+@@ -627,9 +660,11 @@
  /// so the watchdog and the real result cannot both win.
  - (void)beginImportFromProvider:(NSItemProvider *)ip
                           typeID:(NSString *)typeID
@@ -1665,7 +3195,7 @@
  
      __weak typeof(self) weakSelf = self;
      __block BOOL done = NO;
-@@ -642,11 +661,17 @@
+@@ -642,11 +677,17 @@
              self2.importInFlight = NO;
              if (dest) {
                  VCamConfig *cfg = [VCamConfig shared];
@@ -1685,7 +3215,7 @@
          });
      };
  
-@@ -655,21 +680,36 @@
+@@ -655,21 +696,36 @@
      // recovers with an explanation instead of hanging.
      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(90 * NSEC_PER_SEC)),
                     dispatch_get_main_queue(), ^{
@@ -1726,7 +3256,7 @@
  }
  
  - (void)presentDocumentPickerForAudio:(BOOL)audio {
-@@ -700,7 +740,7 @@
+@@ -700,7 +756,7 @@
  
      NSString *dest = [self importFileAtURL:url asVideo:isVideo audio:audio];
      if (!dest) {
@@ -1735,7 +3265,7 @@
          return;
      }
  
-@@ -787,16 +827,14 @@
+@@ -787,16 +843,14 @@
  // -- Daemon restart ------------------------------------------------------
  - (void)confirmRestartDaemon {
      UIAlertController *a = [UIAlertController
@@ -1756,7 +3286,7 @@
                                            style:UIAlertActionStyleDestructive
                                          handler:^(UIAlertAction *x) {
          // Killing the daemon makes launchd respawn it, which re-runs injection.
-@@ -810,10 +848,8 @@
+@@ -810,10 +864,8 @@
          BOOL killedCaptured = [weakSelf spawnKillall:"cameracaptured"];
          BOOL killedMediaserverd = [weakSelf spawnKillall:"mediaserverd"];
          if (!killedCaptured && !killedMediaserverd) {
@@ -1769,7 +3299,7 @@
          }
      }]];
      [self presentViewController:a animated:YES completion:nil];
-@@ -861,7 +897,7 @@
+@@ -861,7 +913,7 @@
  }
  
  - (void)showError:(NSString *)message {
@@ -1780,162 +3310,736 @@
  - (void)alert:(NSString *)title message:(NSString *)message {
 --- a/VCamApp/VCamPerAppViewController.m
 +++ b/VCamApp/VCamPerAppViewController.m
-@@ -150,10 +150,10 @@
- 
- - (void)viewDidLoad {
-     [super viewDidLoad];
+@@ -1,241 +1,241 @@
+-// VCamPerAppViewController.m -- Installed-app allow-list
+-//
+-// App discovery is attempted three ways, in order, so the list is never empty:
+-//   1. LSApplicationWorkspace (private, fastest, gives display names + icons)
+-//   2. A scan of the on-disk bundle containers
+-//   3. A scan of /Applications (system + jailbreak apps)
+-
+-#import "VCamPerAppViewController.h"
+-#import "../Shared/VCamConfig.h"
+-#import "../Shared/VCamTypes.h"
+-#import <objc/runtime.h>
+-#import <objc/message.h>
+-
+-// -- Entry model ----------------------------------------------------------
+-@interface VCamAppEntry : NSObject
+-@property (nonatomic, copy) NSString *bundleID;
+-@property (nonatomic, copy) NSString *name;
+-@property (nonatomic, strong) UIImage *icon;
+-@end
+-
+-@implementation VCamAppEntry
+-@end
+-
+-// -- Discovery ------------------------------------------------------------
+-static NSArray<VCamAppEntry *> *vcam_discover_via_workspace(void) {
+-    Class wsClass = objc_getClass("LSApplicationWorkspace");
+-    if (!wsClass) return nil;
+-
+-    id ws = ((id (*)(id, SEL))objc_msgSend)(wsClass,
+-                sel_registerName("defaultWorkspace"));
+-    if (!ws) return nil;
+-
+-    SEL allSel = sel_registerName("allInstalledApplications");
+-    if (![ws respondsToSelector:allSel]) return nil;
+-
+-    NSArray *proxies = ((id (*)(id, SEL))objc_msgSend)(ws, allSel);
+-    if (![proxies isKindOfClass:NSArray.class]) return nil;
+-
+-    NSMutableArray<VCamAppEntry *> *out = [NSMutableArray array];
+-
+-    for (id proxy in proxies) {
+-        @try {
+-            NSString *bid = nil;
+-            SEL bidSel = sel_registerName("applicationIdentifier");
+-            if ([proxy respondsToSelector:bidSel]) {
+-                bid = ((id (*)(id, SEL))objc_msgSend)(proxy, bidSel);
+-            }
+-            if (!bid.length) continue;
+-
+-            // Skip Apple's internal/daemon bundles that have no UI.
+-            SEL typeSel = sel_registerName("applicationType");
+-            NSString *type = nil;
+-            if ([proxy respondsToSelector:typeSel]) {
+-                type = ((id (*)(id, SEL))objc_msgSend)(proxy, typeSel);
+-            }
+-            if ([type isEqualToString:@"Hidden"]) continue;
+-
+-            NSString *name = nil;
+-            SEL nameSel = sel_registerName("localizedName");
+-            if ([proxy respondsToSelector:nameSel]) {
+-                name = ((id (*)(id, SEL))objc_msgSend)(proxy, nameSel);
+-            }
+-
+-            VCamAppEntry *e = [VCamAppEntry new];
+-            e.bundleID = bid;
+-            e.name     = name.length ? name : bid;
+-            [out addObject:e];
+-        } @catch (NSException *ex) {
+-            continue;
+-        }
+-    }
+-    return out.count ? out : nil;
+-}
+-
+-static void vcam_scan_directory(NSString *dir,
+-                                 NSMutableDictionary<NSString *, VCamAppEntry *> *into) {
+-    NSFileManager *fm = [NSFileManager defaultManager];
+-    NSArray *children = [fm contentsOfDirectoryAtPath:dir error:nil];
+-
+-    for (NSString *child in children) {
+-        NSString *path = [dir stringByAppendingPathComponent:child];
+-
+-        // Two shapes: <dir>/Foo.app, or <dir>/<UUID>/Foo.app
+-        NSArray *candidates;
+-        if ([child hasSuffix:@".app"]) {
+-            candidates = @[path];
+-        } else {
+-            NSMutableArray *nested = [NSMutableArray array];
+-            for (NSString *g in [fm contentsOfDirectoryAtPath:path error:nil]) {
+-                if ([g hasSuffix:@".app"]) {
+-                    [nested addObject:[path stringByAppendingPathComponent:g]];
+-                }
+-            }
+-            candidates = nested;
+-        }
+-
+-        for (NSString *appPath in candidates) {
+-            NSString *plist = [appPath stringByAppendingPathComponent:@"Info.plist"];
+-            NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:plist];
+-            NSString *bid = info[@"CFBundleIdentifier"];
+-            if (!bid.length || into[bid]) continue;
+-
+-            // Needs a launchable UI to be worth listing.
+-            if (!info[@"CFBundleExecutable"]) continue;
+-
+-            VCamAppEntry *e = [VCamAppEntry new];
+-            e.bundleID = bid;
+-            e.name     = info[@"CFBundleDisplayName"]
+-                          ?: info[@"CFBundleName"]
+-                          ?: bid;
+-            into[bid] = e;
+-        }
+-    }
+-}
+-
+-static NSArray<VCamAppEntry *> *vcam_discover_apps(void) {
+-    NSArray *viaWorkspace = vcam_discover_via_workspace();
+-    if (viaWorkspace.count) {
+-        return [viaWorkspace sortedArrayUsingComparator:^NSComparisonResult(VCamAppEntry *a,
+-                                                                            VCamAppEntry *b) {
+-            return [a.name localizedCaseInsensitiveCompare:b.name];
+-        }];
+-    }
+-
+-    VCamLogI("PerApp: LSApplicationWorkspace unavailable, scanning disk");
+-
+-    NSMutableDictionary<NSString *, VCamAppEntry *> *found = [NSMutableDictionary dictionary];
+-    vcam_scan_directory(@"/var/containers/Bundle/Application", found);
+-    vcam_scan_directory(@"/private/var/containers/Bundle/Application", found);
+-    vcam_scan_directory(@"/Applications", found);
+-
+-    return [found.allValues sortedArrayUsingComparator:^NSComparisonResult(VCamAppEntry *a,
+-                                                                           VCamAppEntry *b) {
+-        return [a.name localizedCaseInsensitiveCompare:b.name];
+-    }];
+-}
+-
+-// -- View controller ------------------------------------------------------
+-@interface VCamPerAppViewController () <UISearchBarDelegate>
+-@property (nonatomic, copy) NSArray<VCamAppEntry *> *allApps;
+-@property (nonatomic, copy) NSArray<VCamAppEntry *> *visibleApps;
+-@property (nonatomic, strong) UISearchBar *searchBar;
+-@end
+-
+-@implementation VCamPerAppViewController
+-
+-- (instancetype)init {
+-    return [super initWithStyle:UITableViewStyleInsetGrouped];
+-}
+-
+-- (void)viewDidLoad {
+-    [super viewDidLoad];
 -    self.title = @"Enabled Apps";
-+    self.title = @"Ứng dụng đã bật";
- 
-     self.searchBar = [[UISearchBar alloc] init];
+-
+-    self.searchBar = [[UISearchBar alloc] init];
 -    self.searchBar.placeholder = @"Search apps";
-+    self.searchBar.placeholder = @"Tìm ứng dụng";
-     self.searchBar.delegate = self;
-     self.searchBar.searchBarStyle = UISearchBarStyleMinimal;
-     [self.searchBar sizeToFit];
-@@ -201,9 +201,9 @@
- }
- 
- - (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)s {
+-    self.searchBar.delegate = self;
+-    self.searchBar.searchBarStyle = UISearchBarStyleMinimal;
+-    [self.searchBar sizeToFit];
+-    self.tableView.tableHeaderView = self.searchBar;
+-
+-    UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc]
+-        initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+-    [spinner startAnimating];
+-    self.navigationItem.rightBarButtonItem =
+-        [[UIBarButtonItem alloc] initWithCustomView:spinner];
+-
+-    __weak typeof(self) weakSelf = self;
+-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+-        NSArray *apps = vcam_discover_apps();
+-        dispatch_async(dispatch_get_main_queue(), ^{
+-            weakSelf.allApps     = apps;
+-            weakSelf.visibleApps = apps;
+-            weakSelf.navigationItem.rightBarButtonItem = nil;
+-            [weakSelf.tableView reloadData];
+-        });
+-    });
+-}
+-
+-// -- Search --------------------------------------------------------------
+-- (void)searchBar:(UISearchBar *)searchBar textDidChange:(NSString *)text {
+-    if (!text.length) {
+-        self.visibleApps = self.allApps;
+-    } else {
+-        NSPredicate *p = [NSPredicate predicateWithBlock:^BOOL(VCamAppEntry *e, id b) {
+-            return [e.name localizedCaseInsensitiveContainsString:text]
+-                || [e.bundleID localizedCaseInsensitiveContainsString:text];
+-        }];
+-        self.visibleApps = [self.allApps filteredArrayUsingPredicate:p];
+-    }
+-    [self.tableView reloadData];
+-}
+-
+-- (void)searchBarSearchButtonClicked:(UISearchBar *)searchBar {
+-    [searchBar resignFirstResponder];
+-}
+-
+-// -- Table ---------------------------------------------------------------
+-- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s {
+-    return self.visibleApps.count;
+-}
+-
+-- (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)s {
 -    if (!self.allApps) return @"Loading installed apps…";
-+    if (!self.allApps) return @"Đang tải ứng dụng đã cài…";
-     return [NSString stringWithFormat:
+-    return [NSString stringWithFormat:
 -            @"%lu apps found. Toggles here only take effect while Per-App Mode is on.",
+-            (unsigned long)self.allApps.count];
+-}
+-
+-- (UITableViewCell *)tableView:(UITableView *)tv
+-         cellForRowAtIndexPath:(NSIndexPath *)ip {
+-    VCamAppEntry *e = self.visibleApps[ip.row];
+-
+-    UITableViewCell *cell = [tv dequeueReusableCellWithIdentifier:@"app"];
+-    if (!cell) {
+-        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+-                                       reuseIdentifier:@"app"];
+-    }
+-
+-    cell.textLabel.text       = e.name;
+-    cell.detailTextLabel.text = e.bundleID;
+-    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+-    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+-
+-    UISwitch *sw = [[UISwitch alloc] init];
+-    sw.on = [[VCamConfig shared].perAppList containsObject:e.bundleID];
+-    sw.tag = ip.row;
+-    [sw addTarget:self action:@selector(appToggled:)
+-        forControlEvents:UIControlEventValueChanged];
+-    cell.accessoryView = sw;
+-
+-    return cell;
+-}
+-
+-- (void)appToggled:(UISwitch *)sw {
+-    if (sw.tag >= (NSInteger)self.visibleApps.count) return;
+-    VCamAppEntry *e = self.visibleApps[sw.tag];
+-    [[VCamConfig shared] setApp:e.bundleID enabled:sw.isOn];
+-}
+-
+-@end
++// VCamPerAppViewController.m -- Installed-app allow-list
++//
++// App discovery is attempted three ways, in order, so the list is never empty:
++//   1. LSApplicationWorkspace (private, fastest, gives display names + icons)
++//   2. A scan of the on-disk bundle containers
++//   3. A scan of /Applications (system + jailbreak apps)
++
++#import "VCamPerAppViewController.h"
++#import "../Shared/VCamConfig.h"
++#import "../Shared/VCamTypes.h"
++#import <objc/runtime.h>
++#import <objc/message.h>
++
++// -- Entry model ----------------------------------------------------------
++@interface VCamAppEntry : NSObject
++@property (nonatomic, copy) NSString *bundleID;
++@property (nonatomic, copy) NSString *name;
++@property (nonatomic, strong) UIImage *icon;
++@end
++
++@implementation VCamAppEntry
++@end
++
++// -- Discovery ------------------------------------------------------------
++static NSArray<VCamAppEntry *> *vcam_discover_via_workspace(void) {
++    Class wsClass = objc_getClass("LSApplicationWorkspace");
++    if (!wsClass) return nil;
++
++    id ws = ((id (*)(id, SEL))objc_msgSend)(wsClass,
++                sel_registerName("defaultWorkspace"));
++    if (!ws) return nil;
++
++    SEL allSel = sel_registerName("allInstalledApplications");
++    if (![ws respondsToSelector:allSel]) return nil;
++
++    NSArray *proxies = ((id (*)(id, SEL))objc_msgSend)(ws, allSel);
++    if (![proxies isKindOfClass:NSArray.class]) return nil;
++
++    NSMutableArray<VCamAppEntry *> *out = [NSMutableArray array];
++
++    for (id proxy in proxies) {
++        @try {
++            NSString *bid = nil;
++            SEL bidSel = sel_registerName("applicationIdentifier");
++            if ([proxy respondsToSelector:bidSel]) {
++                bid = ((id (*)(id, SEL))objc_msgSend)(proxy, bidSel);
++            }
++            if (!bid.length) continue;
++
++            // Skip Apple's internal/daemon bundles that have no UI.
++            SEL typeSel = sel_registerName("applicationType");
++            NSString *type = nil;
++            if ([proxy respondsToSelector:typeSel]) {
++                type = ((id (*)(id, SEL))objc_msgSend)(proxy, typeSel);
++            }
++            if ([type isEqualToString:@"Hidden"]) continue;
++
++            NSString *name = nil;
++            SEL nameSel = sel_registerName("localizedName");
++            if ([proxy respondsToSelector:nameSel]) {
++                name = ((id (*)(id, SEL))objc_msgSend)(proxy, nameSel);
++            }
++
++            VCamAppEntry *e = [VCamAppEntry new];
++            e.bundleID = bid;
++            e.name     = name.length ? name : bid;
++            [out addObject:e];
++        } @catch (NSException *ex) {
++            continue;
++        }
++    }
++    return out.count ? out : nil;
++}
++
++static void vcam_scan_directory(NSString *dir,
++                                 NSMutableDictionary<NSString *, VCamAppEntry *> *into) {
++    NSFileManager *fm = [NSFileManager defaultManager];
++    NSArray *children = [fm contentsOfDirectoryAtPath:dir error:nil];
++
++    for (NSString *child in children) {
++        NSString *path = [dir stringByAppendingPathComponent:child];
++
++        // Two shapes: <dir>/Foo.app, or <dir>/<UUID>/Foo.app
++        NSArray *candidates;
++        if ([child hasSuffix:@".app"]) {
++            candidates = @[path];
++        } else {
++            NSMutableArray *nested = [NSMutableArray array];
++            for (NSString *g in [fm contentsOfDirectoryAtPath:path error:nil]) {
++                if ([g hasSuffix:@".app"]) {
++                    [nested addObject:[path stringByAppendingPathComponent:g]];
++                }
++            }
++            candidates = nested;
++        }
++
++        for (NSString *appPath in candidates) {
++            NSString *plist = [appPath stringByAppendingPathComponent:@"Info.plist"];
++            NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:plist];
++            NSString *bid = info[@"CFBundleIdentifier"];
++            if (!bid.length || into[bid]) continue;
++
++            // Needs a launchable UI to be worth listing.
++            if (!info[@"CFBundleExecutable"]) continue;
++
++            VCamAppEntry *e = [VCamAppEntry new];
++            e.bundleID = bid;
++            e.name     = info[@"CFBundleDisplayName"]
++                          ?: info[@"CFBundleName"]
++                          ?: bid;
++            into[bid] = e;
++        }
++    }
++}
++
++static NSArray<VCamAppEntry *> *vcam_discover_apps(void) {
++    NSArray *viaWorkspace = vcam_discover_via_workspace();
++    if (viaWorkspace.count) {
++        return [viaWorkspace sortedArrayUsingComparator:^NSComparisonResult(VCamAppEntry *a,
++                                                                            VCamAppEntry *b) {
++            return [a.name localizedCaseInsensitiveCompare:b.name];
++        }];
++    }
++
++    VCamLogI("PerApp: LSApplicationWorkspace unavailable, scanning disk");
++
++    NSMutableDictionary<NSString *, VCamAppEntry *> *found = [NSMutableDictionary dictionary];
++    vcam_scan_directory(@"/var/containers/Bundle/Application", found);
++    vcam_scan_directory(@"/private/var/containers/Bundle/Application", found);
++    vcam_scan_directory(@"/Applications", found);
++
++    return [found.allValues sortedArrayUsingComparator:^NSComparisonResult(VCamAppEntry *a,
++                                                                           VCamAppEntry *b) {
++        return [a.name localizedCaseInsensitiveCompare:b.name];
++    }];
++}
++
++// -- View controller ------------------------------------------------------
++@interface VCamPerAppViewController () <UISearchBarDelegate>
++@property (nonatomic, copy) NSArray<VCamAppEntry *> *allApps;
++@property (nonatomic, copy) NSArray<VCamAppEntry *> *visibleApps;
++@property (nonatomic, strong) UISearchBar *searchBar;
++@end
++
++@implementation VCamPerAppViewController
++
++- (instancetype)init {
++    return [super initWithStyle:UITableViewStyleInsetGrouped];
++}
++
++- (void)viewDidLoad {
++    [super viewDidLoad];
++    self.title = @"Ứng dụng đã bật";
++
++    self.searchBar = [[UISearchBar alloc] init];
++    self.searchBar.placeholder = @"Tìm ứng dụng";
++    self.searchBar.delegate = self;
++    self.searchBar.searchBarStyle = UISearchBarStyleMinimal;
++    [self.searchBar sizeToFit];
++    self.tableView.tableHeaderView = self.searchBar;
++
++    UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc]
++        initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
++    [spinner startAnimating];
++    self.navigationItem.rightBarButtonItem =
++        [[UIBarButtonItem alloc] initWithCustomView:spinner];
++
++    __weak typeof(self) weakSelf = self;
++    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++        NSArray *apps = vcam_discover_apps();
++        dispatch_async(dispatch_get_main_queue(), ^{
++            weakSelf.allApps     = apps;
++            weakSelf.visibleApps = apps;
++            weakSelf.navigationItem.rightBarButtonItem = nil;
++            [weakSelf.tableView reloadData];
++        });
++    });
++}
++
++// -- Search --------------------------------------------------------------
++- (void)searchBar:(UISearchBar *)searchBar textDidChange:(NSString *)text {
++    if (!text.length) {
++        self.visibleApps = self.allApps;
++    } else {
++        NSPredicate *p = [NSPredicate predicateWithBlock:^BOOL(VCamAppEntry *e, id b) {
++            return [e.name localizedCaseInsensitiveContainsString:text]
++                || [e.bundleID localizedCaseInsensitiveContainsString:text];
++        }];
++        self.visibleApps = [self.allApps filteredArrayUsingPredicate:p];
++    }
++    [self.tableView reloadData];
++}
++
++- (void)searchBarSearchButtonClicked:(UISearchBar *)searchBar {
++    [searchBar resignFirstResponder];
++}
++
++// -- Table ---------------------------------------------------------------
++- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s {
++    return self.visibleApps.count;
++}
++
++- (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)s {
++    if (!self.allApps) return @"Đang tải ứng dụng đã cài…";
++    return [NSString stringWithFormat:
 +            @"Tìm thấy %lu ứng dụng. Các công tắc chỉ có hiệu lực khi bật chế độ theo từng ứng dụng.",
-             (unsigned long)self.allApps.count];
- }
- 
++            (unsigned long)self.allApps.count];
++}
++
++- (UITableViewCell *)tableView:(UITableView *)tv
++         cellForRowAtIndexPath:(NSIndexPath *)ip {
++    VCamAppEntry *e = self.visibleApps[ip.row];
++
++    UITableViewCell *cell = [tv dequeueReusableCellWithIdentifier:@"app"];
++    if (!cell) {
++        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
++                                       reuseIdentifier:@"app"];
++    }
++
++    cell.textLabel.text       = e.name;
++    cell.detailTextLabel.text = e.bundleID;
++    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
++    cell.selectionStyle = UITableViewCellSelectionStyleNone;
++
++    UISwitch *sw = [[UISwitch alloc] init];
++    sw.on = [[VCamConfig shared].perAppList containsObject:e.bundleID];
++    sw.tag = ip.row;
++    [sw addTarget:self action:@selector(appToggled:)
++        forControlEvents:UIControlEventValueChanged];
++    cell.accessoryView = sw;
++
++    return cell;
++}
++
++- (void)appToggled:(UISwitch *)sw {
++    if (sw.tag >= (NSInteger)self.visibleApps.count) return;
++    VCamAppEntry *e = self.visibleApps[sw.tag];
++    [[VCamConfig shared] setApp:e.bundleID enabled:sw.isOn];
++}
++
++@end
 --- a/VCamApp/VCamDiagnosticsViewController.m
 +++ b/VCamApp/VCamDiagnosticsViewController.m
-@@ -74,9 +74,9 @@
- 
- - (void)viewDidLoad {
-     [super viewDidLoad];
+@@ -1,494 +1,464 @@
+-// VCamDiagnosticsViewController.m -- What the daemon is actually doing
+-#import "VCamDiagnosticsViewController.h"
+-#import "../Shared/VCamDiagnostics.h"
+-#import "../Shared/VCamSharedState.h"
+-#import "../Shared/VCamConfig.h"
+-#import "../Shared/VCamTypes.h"
+-#import "../Shared/VCamPaths.h"
+-
+-#include <signal.h>
+-#include <errno.h>
+-
+-// -- A single displayed line ----------------------------------------------
+-@interface VCamDiagRow : NSObject
+-@property (nonatomic, copy) NSString *label;
+-@property (nonatomic, copy) NSString *value;
+-@property (nonatomic, copy) NSString *note;     // shown in a second line
+-@property (nonatomic, strong) UIColor *valueColor;
+-@end
+-@implementation VCamDiagRow
+-+ (VCamDiagRow *)label:(NSString *)l value:(NSString *)v {
+-    VCamDiagRow *r = [VCamDiagRow new];
+-    r.label = l; r.value = v;
+-    return r;
+-}
+-+ (VCamDiagRow *)label:(NSString *)l value:(NSString *)v
+-                  note:(NSString *)n color:(UIColor *)c {
+-    VCamDiagRow *r = [VCamDiagRow new];
+-    r.label = l; r.value = v; r.note = n; r.valueColor = c;
+-    return r;
+-}
+-@end
+-
+-@interface VCamDiagSection : NSObject
+-@property (nonatomic, copy) NSString *header;
+-@property (nonatomic, copy) NSString *footer;
+-@property (nonatomic, copy) NSArray<VCamDiagRow *> *rows;
+-+ (VCamDiagSection *)header:(NSString *)h footer:(NSString *)f
+-                       rows:(NSArray *)rows;
+-@end
+-@implementation VCamDiagSection
+-+ (VCamDiagSection *)header:(NSString *)h footer:(NSString *)f
+-                       rows:(NSArray *)rows {
+-    VCamDiagSection *s = [VCamDiagSection new];
+-    s.header = h; s.footer = f; s.rows = rows;
+-    return s;
+-}
+-@end
+-
+-// -- Hook table -----------------------------------------------------------
+-typedef struct { uint32_t bit; const char *name; const char *covers; } VCamHookInfo;
+-
+-static const VCamHookInfo kHooks[] = {
+-    { kVCamHookEmit,         "BWNodeOutput",                     "every frame; also the fallback route" },
+-    { kVCamHookImageQueue,   "BWImageQueueSinkNode",             "in-process delivery" },
+-    { kVCamHookRemoteQueue,  "BWRemoteQueueSinkNode",            "third-party apps" },
+-    { kVCamHookPhotoEncoder, "BWPhotoEncoderNode",               "photo capture" },
+-    { kVCamHookStillImage,   "BWStillImageSampleBufferSinkNode", "still delivery" },
+-    { kVCamHookStillScaler,  "BWStillImageScalerNode",           "photo scaling" },
+-    { kVCamHookVideoComp,    "BWVideoCompressorNode",            "movie recording" },
+-    { kVCamHookAudioConv,    "BWAudioConverterNode",             "microphone audio" },
+-    { kVCamHookDiscovered,   "discovered sinks",                 "runtime class discovery" },
+-};
+-
+-@interface VCamDiagnosticsViewController ()
+-@property (nonatomic, copy) NSArray<VCamDiagSection *> *sections;
+-@property (nonatomic, strong) NSTimer *refreshTimer;
+-@end
+-
+-@implementation VCamDiagnosticsViewController
+-
+-- (instancetype)init {
+-    return [super initWithStyle:UITableViewStyleInsetGrouped];
+-}
+-
+-- (void)viewDidLoad {
+-    [super viewDidLoad];
 -    self.title = @"Diagnostics";
-+    self.title = @"Chẩn đoán";
-     self.navigationItem.rightBarButtonItem =
+-    self.navigationItem.rightBarButtonItem =
 -        [[UIBarButtonItem alloc] initWithTitle:@"Copy"
-+        [[UIBarButtonItem alloc] initWithTitle:@"Sao chép"
-                                          style:UIBarButtonItemStylePlain
-                                         target:self
-                                         action:@selector(copyReport)];
-@@ -145,65 +145,54 @@
-     UIColor  *loadColor;
-     NSString *daemonFooter;
-     if (daemonAlive) {
+-                                         style:UIBarButtonItemStylePlain
+-                                        target:self
+-                                        action:@selector(copyReport)];
+-    [self rebuild];
+-}
+-
+-- (void)viewWillAppear:(BOOL)animated {
+-    [super viewWillAppear:animated];
+-    // Counters move at 30Hz; twice a second is plenty to watch them climb.
+-    self.refreshTimer =
+-        [NSTimer scheduledTimerWithTimeInterval:0.5
+-                                        repeats:YES
+-                                          block:^(NSTimer *t) { [self rebuild]; }];
+-}
+-
+-- (void)viewWillDisappear:(BOOL)animated {
+-    [super viewWillDisappear:animated];
+-    [self.refreshTimer invalidate];
+-    self.refreshTimer = nil;
+-}
+-
+-// -- Model ---------------------------------------------------------------
+-- (void)rebuild {
+-    vcam_shm_open();
+-
+-    VCamDiagnostics d;
+-    vcam_diag_read(&d);
+-
+-    VCamSharedState st;
+-    vcam_shm_read(&st);
+-
+-    uint32_t attempted = atomic_load(&d.hooksAttempted);
+-    uint32_t installed = atomic_load(&d.hooksInstalled);
+-    uint64_t seen      = atomic_load(&d.framesSeen);
+-    uint64_t replaced  = atomic_load(&d.framesReplaced);
+-    uint64_t driven    = atomic_load(&d.framesDriven);
+-    uint32_t tier      = atomic_load(&d.activeTier);
+-    uint32_t variants  = atomic_load(&d.variantCount);
+-    uint32_t renders   = atomic_load(&d.renders);
+-    uint32_t cacheHits = atomic_load(&d.cacheHits);
+-    uint32_t declined  = atomic_load(&d.declinedFormat);
+-    uint32_t iosVer    = atomic_load(&d.iosVersion);
+-    uint32_t lastErr   = atomic_load(&d.lastError);
+-    uint32_t pid       = atomic_load(&d.daemonPid);
+-
+-    NSMutableArray<VCamDiagSection *> *out = [NSMutableArray array];
+-
+-    // ---- Daemon ------------------------------------------------------
+-    BOOL daemonAlive = (pid != 0) && (kill((pid_t)pid, 0) == 0 || errno == EPERM);
+-
+-    // The breadcrumb is the key to telling the failure modes apart. The daemon
+-    // drops it to a plain plist the moment its constructor runs -- before shared
+-    // memory, which is the thing most likely to fail. So:
+-    //   no breadcrumb        -> the dylib never loaded into cameracaptured
+-    //   breadcrumb step<live -> it loaded but stalled (step says where)
+-    // Unlike the live diagnostics, this survives a shared-memory failure,
+-    // because it does not live in shared memory.
+-    NSDictionary *crumb =
+-        [NSDictionary dictionaryWithContentsOfFile:VCamBreadcrumbPath()];
+-    NSString *crumbStep = crumb[@"step"];
+-    NSString *crumbProc = crumb[@"process"];
+-    NSTimeInterval crumbAge =
+-        crumb ? ([NSDate date].timeIntervalSince1970 - [crumb[@"at"] doubleValue]) : -1;
+-
+-    NSString *loadState;
+-    UIColor  *loadColor;
+-    NSString *daemonFooter;
+-    if (daemonAlive) {
 -        loadState = @"Yes"; loadColor = UIColor.systemGreenColor;
-+        loadState = @"Có"; loadColor = UIColor.systemGreenColor;
-         daemonFooter = nil;
-     } else if (crumb) {
-         // The dylib definitely loaded -- it wrote this. It just did not finish.
+-        daemonFooter = nil;
+-    } else if (crumb) {
+-        // The dylib definitely loaded -- it wrote this. It just did not finish.
 -        loadState = [NSString stringWithFormat:@"Loaded, stalled at “%@”",
-+        loadState = [NSString stringWithFormat:@"Đã nạp, bị kẹt ở bước “%@”",
-                      crumbStep ?: @"?"];
-         loadColor = UIColor.systemOrangeColor;
-         if ([crumbStep isEqualToString:@"shm-failed"]) {
+-                     crumbStep ?: @"?"];
+-        loadColor = UIColor.systemOrangeColor;
+-        if ([crumbStep isEqualToString:@"shm-failed"]) {
 -            daemonFooter = @"The dylib injected into the camera daemon but could "
 -                            "not open its shared memory — a sandbox or permissions "
 -                            "problem on the shared file, not an injection failure. "
 -                            "This is the case the jailbreak-root path change is "
 -                            "meant to fix; if you still see it, the daemon cannot "
 -                            "reach the file at all.";
-+            daemonFooter = @"Thư viện đã nạp vào dịch vụ camera nhưng không mở được bộ nhớ dùng chung. Hãy kiểm tra quyền truy cập tệp bộ nhớ dùng chung.";
-         } else if ([crumbStep isEqualToString:@"killswitch"]) {
+-        } else if ([crumbStep isEqualToString:@"killswitch"]) {
 -            daemonFooter = @"The dylib loaded but the boot-loop kill switch is "
 -                            "engaged. Clear it under Safety on the main screen.";
-+            daemonFooter = @"Thư viện đã nạp và khóa an toàn đang bật. Có thể mở khóa trong mục An toàn sau khi xử lý nguyên nhân.";
-         } else {
+-        } else {
 -            daemonFooter = @"The dylib injected and started but did not reach the "
 -                            "running state. The step above is how far it got.";
-+            daemonFooter = @"Thư viện đã nạp nhưng chưa chạy xong. Xem bước đã thực hiện ở trên.";
-         }
-     } else {
+-        }
+-    } else {
 -        loadState = @"No"; loadColor = UIColor.systemRedColor;
 -        daemonFooter = @"No sign the dylib ever loaded into cameracaptured — no "
 -                        "live report and no startup breadcrumb. The camera daemon "
 -                        "respawns when a camera app opens; if this stays “No” "
 -                        "after opening Camera, injection into the daemon is not "
 -                        "happening. A userspace reboot after install is the usual fix.";
-+        loadState = @"Không"; loadColor = UIColor.systemRedColor;
-+        daemonFooter = @"Chưa thấy thư viện phản hồi từ dịch vụ camera. Mở ứng dụng Camera và kiểm tra lại. Nếu vừa cài tweak, hãy khởi động lại không gian người dùng.";
-     }
- 
-     NSMutableArray<VCamDiagRow *> *daemonRows = [NSMutableArray arrayWithObject:
+-    }
+-
+-    NSMutableArray<VCamDiagRow *> *daemonRows = [NSMutableArray arrayWithObject:
 -        [VCamDiagRow label:@"Dylib loaded"
-+        [VCamDiagRow label:@"Thư viện đã nạp"
-                      value:loadState
-                       note:(crumb && !daemonAlive && crumbProc)
+-                     value:loadState
+-                      note:(crumb && !daemonAlive && crumbProc)
 -                             ? [NSString stringWithFormat:@"in %@, %.0fs ago",
-+                             ? [NSString stringWithFormat:@"trong %@, %.0f giây trước",
-                                  crumbProc, crumbAge]
-                              : nil
-                      color:loadColor]];
- 
-     [daemonRows addObjectsFromArray:@[
+-                                 crumbProc, crumbAge]
+-                             : nil
+-                     color:loadColor]];
+-
+-    [daemonRows addObjectsFromArray:@[
 -        [VCamDiagRow label:@"Reporting live"
 -                     value:daemonAlive ? @"Yes" : @"No"
-+        [VCamDiagRow label:@"Đang báo trạng thái"
-+                     value:daemonAlive ? @"Có" : @"Không"
-                       note:nil
-                      color:daemonAlive ? UIColor.systemGreenColor : nil],
+-                      note:nil
+-                     color:daemonAlive ? UIColor.systemGreenColor : nil],
 -        [VCamDiagRow label:@"Process" value:pid ? [NSString stringWithFormat:@"%u", pid]
-+        [VCamDiagRow label:@"Tiến trình" value:pid ? [NSString stringWithFormat:@"%u", pid]
-                                                 : @"—"],
-         [VCamDiagRow label:@"iOS"
-                      value:iosVer ? [NSString stringWithFormat:@"%u.%u",
-                                       iosVer >> 16, iosVer & 0xFFFF]
-                                   : @"—"],
+-                                                : @"—"],
+-        [VCamDiagRow label:@"iOS"
+-                     value:iosVer ? [NSString stringWithFormat:@"%u.%u",
+-                                      iosVer >> 16, iosVer & 0xFFFF]
+-                                  : @"—"],
 -        [VCamDiagRow label:@"Delivery tier"
-+        [VCamDiagRow label:@"Tầng cấp khung hình"
-                      value:[NSString stringWithFormat:@"%u — %s",
-                              tier, vcam_diag_tier_name(tier)]
-                       note:tier == VCamTierSinkHooks
-                              ? nil
+-                     value:[NSString stringWithFormat:@"%u — %s",
+-                             tier, vcam_diag_tier_name(tier)]
+-                      note:tier == VCamTierSinkHooks
+-                             ? nil
 -                             : @"Escalated from the preferred route"
-+                             : @"Đã chuyển khỏi đường truyền ưu tiên"
-                      color:tier == VCamTierSinkHooks ? nil
-                                                      : UIColor.systemOrangeColor],
+-                     color:tier == VCamTierSinkHooks ? nil
+-                                                     : UIColor.systemOrangeColor],
 -        [VCamDiagRow label:@"Last error"
-+        [VCamDiagRow label:@"Lỗi gần nhất"
-                      value:[NSString stringWithFormat:@"%s",
-                              vcam_diag_error_name(lastErr)]
-                       note:nil
-@@ -211,7 +200,7 @@
-                                                         : UIColor.systemRedColor],
-     ]];
- 
+-                     value:[NSString stringWithFormat:@"%s",
+-                             vcam_diag_error_name(lastErr)]
+-                      note:nil
+-                     color:lastErr == VCamDiagErrorNone ? nil
+-                                                        : UIColor.systemRedColor],
+-    ]];
+-
 -    [out addObject:[VCamDiagSection header:@"Camera Daemon"
-+    [out addObject:[VCamDiagSection header:@"Dịch vụ camera"
-                                     footer:daemonFooter
-                                       rows:daemonRows]];
- 
-@@ -224,39 +213,29 @@
-     BOOL substituting  = delivered > 0;
-     NSString *framesFooter;
-     if (!st.enabled) {
+-                                    footer:daemonFooter
+-                                      rows:daemonRows]];
+-
+-    // ---- Frames ------------------------------------------------------
+-    // The headline numbers. Seen with nothing replaced AND nothing declined is
+-    // the symptom of a real interception failure; declined frames are a
+-    // deliberate, safe pass-through of a format we will not fake.
+-    uint64_t declinedCount = atomic_load(&d.framesDeclined);
+-    uint64_t delivered = replaced + driven;
+-    BOOL substituting  = delivered > 0;
+-    NSString *framesFooter;
+-    if (!st.enabled) {
 -        framesFooter = @"VCam is off, so no substitution is expected.";
-+        framesFooter = @"Vincent Cam đang tắt.";
-     } else if (st.paused) {
+-    } else if (st.paused) {
 -        framesFooter = @"VCam is paused, so the real camera is passing through.";
-+        framesFooter = @"Vincent Cam đang tạm dừng và sử dụng camera thật.";
-     } else if (seen == 0) {
+-    } else if (seen == 0) {
 -        framesFooter = @"No camera frames have been seen at all. Open a camera "
 -                        "app while this screen is visible and the counters "
 -                        "should start moving.";
-+        framesFooter = @"Chưa nhận được khung hình. Mở ứng dụng Camera rồi xem lại các bộ đếm.";
-     } else if (!substituting && declinedCount > 0) {
+-    } else if (!substituting && declinedCount > 0) {
 -        framesFooter = @"This app asked the camera for a pixel format we do not "
 -                        "synthesise (often 10-bit HDR or a depth format), so its "
 -                        "frames are passed through untouched rather than faked — "
 -                        "which is why it shows the real camera here instead of "
 -                        "crashing. Declined counts those frames.";
-+        framesFooter = @"Ứng dụng yêu cầu định dạng điểm ảnh mà Vincent Cam chưa hỗ trợ, chẳng hạn HDR 10 bit hoặc dữ liệu độ sâu. Các khung hình đó được tính ở mục Đã bỏ qua.";
-     } else if (!substituting) {
+-    } else if (!substituting) {
 -        framesFooter = @"Frames are flowing but none are ours and none were "
 -                        "declined — a genuine interception miss. Check which "
 -                        "hooks installed below.";
-+        framesFooter = @"Đã có khung hình đi qua nhưng chưa ghi nhận lượt thay thế hay bỏ qua. Xem các điểm tích hợp ở bên dưới.";
-     } else {
+-    } else {
 -        framesFooter = @"Replaced counts substitutions at a sink. Driven counts "
 -                        "frames pushed by our own timer when the graph stalled. "
 -                        "Declined counts frames passed through on purpose.";
@@ -1944,89 +4048,87 @@
 -    [out addObject:[VCamDiagSection header:@"Frames" footer:framesFooter rows:@[
 -        [VCamDiagRow label:@"Seen"     value:[self formatCount:seen]],
 -        [VCamDiagRow label:@"Replaced"
-+        framesFooter = @"Đã thay là số khung hình được thay thế. Đã đẩy là số khung do bộ hẹn giờ cấp khi luồng bị treo. Đã bỏ qua là số khung hình được giữ nguyên.";
-+    }
-+
-+    [out addObject:[VCamDiagSection header:@"Khung hình" footer:framesFooter rows:@[
-+        [VCamDiagRow label:@"Đã nhận"     value:[self formatCount:seen]],
-+        [VCamDiagRow label:@"Đã thay"
-                      value:[self formatCount:replaced]
-                       note:nil
-                      color:substituting ? UIColor.systemGreenColor
-                                         : (seen && st.enabled && !st.paused && !declinedCount
-                                             ? UIColor.systemRedColor : nil)],
+-                     value:[self formatCount:replaced]
+-                      note:nil
+-                     color:substituting ? UIColor.systemGreenColor
+-                                        : (seen && st.enabled && !st.paused && !declinedCount
+-                                            ? UIColor.systemRedColor : nil)],
 -        [VCamDiagRow label:@"Driven"   value:[self formatCount:driven]],
 -        [VCamDiagRow label:@"Declined"
-+        [VCamDiagRow label:@"Đã đẩy"   value:[self formatCount:driven]],
-+        [VCamDiagRow label:@"Đã bỏ qua"
-                      value:[self formatCount:declinedCount]
-                       note:nil
-                      color:declinedCount ? UIColor.systemOrangeColor : nil],
-@@ -274,9 +253,9 @@
- 
-         NSString *state;
-         UIColor  *color;
+-                     value:[self formatCount:declinedCount]
+-                      note:nil
+-                     color:declinedCount ? UIColor.systemOrangeColor : nil],
+-    ]]];
+-
+-    // ---- Hooks -------------------------------------------------------
+-    NSMutableArray<VCamDiagRow *> *hookRows = [NSMutableArray array];
+-    int installedCount = 0, attemptedCount = 0;
+-
+-    for (size_t i = 0; i < VCAM_ARRAY_SIZE(kHooks); i++) {
+-        BOOL wasAttempted = (attempted & kHooks[i].bit) != 0;
+-        BOOL isInstalled  = (installed & kHooks[i].bit) != 0;
+-        if (isInstalled)  installedCount++;
+-        if (wasAttempted) attemptedCount++;
+-
+-        NSString *state;
+-        UIColor  *color;
 -        if (isInstalled)        { state = @"Installed"; color = UIColor.systemGreenColor; }
 -        else if (wasAttempted)  { state = @"Failed";    color = UIColor.systemOrangeColor; }
 -        else                    { state = @"Absent";    color = UIColor.secondaryLabelColor; }
-+        if (isInstalled)        { state = @"Đã gắn"; color = UIColor.systemGreenColor; }
-+        else if (wasAttempted)  { state = @"Lỗi";    color = UIColor.systemOrangeColor; }
-+        else                    { state = @"Không có";    color = UIColor.secondaryLabelColor; }
- 
-         [hookRows addObject:[VCamDiagRow label:@(kHooks[i].name)
-                                          value:state
-@@ -287,16 +266,13 @@
-     // "4 of 6" is more useful than "4": the denominator is how many of these
-     // classes exist on this iOS release at all.
-     [out addObject:[VCamDiagSection
+-
+-        [hookRows addObject:[VCamDiagRow label:@(kHooks[i].name)
+-                                         value:state
+-                                          note:@(kHooks[i].covers)
+-                                         color:color]];
+-    }
+-
+-    // "4 of 6" is more useful than "4": the denominator is how many of these
+-    // classes exist on this iOS release at all.
+-    [out addObject:[VCamDiagSection
 -        header:[NSString stringWithFormat:@"Hooks — %d of %d installed",
-+        header:[NSString stringWithFormat:@"Điểm tích hợp — đã gắn %d/%d",
-                  installedCount, attemptedCount]
+-                 installedCount, attemptedCount]
 -        footer:@"\"Absent\" means the class does not exist on this iOS release, "
 -                "which is expected for some of these. \"Failed\" means it exists "
 -                "but its signature did not match what we know how to call — "
 -                "that one is worth reporting."
-+        footer:@"Không có: lớp tương ứng không hiện diện trên bản iOS này. Lỗi: lớp có mặt nhưng chữ ký phương thức không khớp."
-           rows:hookRows]];
- 
-     // ---- Rendering ---------------------------------------------------
+-          rows:hookRows]];
+-
+-    // ---- Rendering ---------------------------------------------------
 -    NSString *declinedStr = @"None";
-+    NSString *declinedStr = @"Không";
-     if (declined) {
-         char fourcc[5] = {
-             (char)((declined >> 24) & 0xFF), (char)((declined >> 16) & 0xFF),
-@@ -309,15 +285,13 @@
-     }
- 
-     [out addObject:[VCamDiagSection
+-    if (declined) {
+-        char fourcc[5] = {
+-            (char)((declined >> 24) & 0xFF), (char)((declined >> 16) & 0xFF),
+-            (char)((declined >>  8) & 0xFF), (char)( declined        & 0xFF), 0
+-        };
+-        for (int i = 0; i < 4; i++) {
+-            if (fourcc[i] < 32 || fourcc[i] > 126) fourcc[i] = '?';
+-        }
+-        declinedStr = @(fourcc);
+-    }
+-
+-    [out addObject:[VCamDiagSection
 -        header:@"Rendering"
 -        footer:@"Each output shape a client asks for is rendered once per source "
 -                "frame and cached, so cache hits should far outnumber renders. A "
 -                "declined format is one we cannot produce — report it."
-+        header:@"Dựng khung hình"
-+        footer:@"Mỗi kích thước đầu ra được dựng một lần cho mỗi khung nguồn và lưu vào bộ đệm. Định dạng bị bỏ qua là định dạng Vincent Cam chưa hỗ trợ."
-           rows:@[
+-          rows:@[
 -        [VCamDiagRow label:@"Pooled shapes" value:[NSString stringWithFormat:@"%u", variants]],
 -        [VCamDiagRow label:@"Renders"       value:[self formatCount:renders]],
 -        [VCamDiagRow label:@"Cache hits"    value:[self formatCount:cacheHits]],
 -        [VCamDiagRow label:@"Declined format"
-+        [VCamDiagRow label:@"Kích thước trong bộ đệm" value:[NSString stringWithFormat:@"%u", variants]],
-+        [VCamDiagRow label:@"Lượt dựng"       value:[self formatCount:renders]],
-+        [VCamDiagRow label:@"Lượt dùng bộ đệm"    value:[self formatCount:cacheHits]],
-+        [VCamDiagRow label:@"Định dạng bị bỏ qua"
-                      value:declinedStr
-                       note:nil
-                      color:declined ? UIColor.systemOrangeColor : nil],
-@@ -327,20 +301,19 @@
-     // Read back from shared memory rather than the plist, so this confirms what
-     // the daemon is actually seeing rather than what the app believes.
-     [out addObject:[VCamDiagSection
+-                     value:declinedStr
+-                      note:nil
+-                     color:declined ? UIColor.systemOrangeColor : nil],
+-    ]]];
+-
+-    // ---- Configuration echo -----------------------------------------
+-    // Read back from shared memory rather than the plist, so this confirms what
+-    // the daemon is actually seeing rather than what the app believes.
+-    [out addObject:[VCamDiagSection
 -        header:@"Daemon's View Of Settings"
 -        footer:@"Read back out of shared memory, so this is what the daemon sees "
 -                "rather than what this app thinks it set."
-+        header:@"Cài đặt dịch vụ camera đang nhận"
-+        footer:@"Các giá trị đọc trực tiếp từ bộ nhớ dùng chung của dịch vụ camera."
-           rows:@[
+-          rows:@[
 -        [VCamDiagRow label:@"Enabled"   value:st.enabled ? @"Yes" : @"No"],
 -        [VCamDiagRow label:@"Paused"    value:st.paused  ? @"Yes" : @"No"],
 -        [VCamDiagRow label:@"Source"    value:st.sourceType == VCamSourceVideo ? @"Video"
@@ -2037,6 +4139,463 @@
 -                     value:st.perAppEnabled ? (st.clientAllowed ? @"Yes" : @"No")
 -                                            : @"n/a (system-wide)"],
 -        [VCamDiagRow label:@"HUD alive" value:st.hudAlive ? @"Yes" : @"No"],
+-    ]]];
+-
+-    // ---- Capture graph ----------------------------------------------
+-    // Nodes the daemon found. The ones flagged recording-related ([*]) and not
+-    // marked hooked are the candidates for why a recorded clip still captures
+-    // the real camera. Full list is in Copy.
+-    NSString *graph = [NSString stringWithContentsOfFile:VCamGraphDumpPath()
+-                                                encoding:NSUTF8StringEncoding
+-                                                   error:nil];
+-    if (graph.length) {
+-        NSMutableArray<VCamDiagRow *> *graphRows = [NSMutableArray array];
+-        NSUInteger total = 0;
+-        for (NSString *line in [graph componentsSeparatedByString:@"\n"]) {
+-            if (![line hasPrefix:@"["]) continue;   // skip comments/blanks
+-            total++;
+-            if (![line containsString:@"[*]"]) continue;   // show recording-ish
+-            // "[R][ ][*] BWSomeNode" -> flags + name
+-            NSRange sp = [line rangeOfString:@" "];
+-            if (sp.location == NSNotFound) continue;
+-            NSString *flags = [line substringToIndex:sp.location];
+-            NSString *name  = [[line substringFromIndex:sp.location + 1]
+-                               stringByTrimmingCharactersInSet:
+-                                   NSCharacterSet.whitespaceCharacterSet];
+-            BOOL nodeRenders = [flags hasPrefix:@"[R]"];
+-            [graphRows addObject:
+-                [VCamDiagRow label:name
+-                             value:nodeRenders ? @"render" : @"—"
+-                              note:nil
+-                             color:nodeRenders ? nil : UIColor.secondaryLabelColor]];
+-        }
+-        if (graphRows.count == 0) {
+-            [graphRows addObject:[VCamDiagRow label:@"No recording-related nodes"
+-                                             value:@""]];
+-        }
+-        [out addObject:[VCamDiagSection
+-            header:[NSString stringWithFormat:@"Capture Graph — %lu nodes",
+-                     (unsigned long)total]
+-            footer:@"Recording-related nodes found on this device. A node marked "
+-                    "“render” that we do not yet hook is the likely reason a "
+-                    "recorded video still shows the real camera. Use Copy for the "
+-                    "full node list."
+-              rows:graphRows]];
+-    }
+-
+-    self.sections = out;
+-    [self.tableView reloadData];
+-}
+-
+-- (NSString *)formatCount:(uint64_t)n {
+-    static NSNumberFormatter *f;
+-    static dispatch_once_t once;
+-    dispatch_once(&once, ^{
+-        f = [NSNumberFormatter new];
+-        f.numberStyle = NSNumberFormatterDecimalStyle;
+-    });
+-    return [f stringFromNumber:@(n)];
+-}
+-
+-// -- Copy a report -------------------------------------------------------
+-- (void)copyReport {
+-    NSMutableString *s = [NSMutableString string];
+-    [s appendString:@"Wam Bam VCam diagnostics\n"];
+-    [s appendFormat:@"app version %@\n\n",
+-        NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] ?: @"?"];
+-
+-    for (VCamDiagSection *sec in self.sections) {
+-        [s appendFormat:@"== %@ ==\n", sec.header];
+-        for (VCamDiagRow *r in sec.rows) {
+-            [s appendFormat:@"  %-22s %@\n", r.label.UTF8String, r.value];
+-        }
+-        [s appendString:@"\n"];
+-    }
+-
+-    // The full capture-graph dump -- every node, not just the recording-related
+-    // ones shown on screen -- so the whole graph can be read off one copy.
+-    NSString *graph = [NSString stringWithContentsOfFile:VCamGraphDumpPath()
+-                                                encoding:NSUTF8StringEncoding
+-                                                   error:nil];
+-    if (graph.length) {
+-        [s appendString:@"== Full capture graph ==\n"];
+-        [s appendString:graph];
+-        [s appendString:@"\n"];
+-    }
+-
+-    UIPasteboard.generalPasteboard.string = s;
+-
+-    UIAlertController *a = [UIAlertController
+-        alertControllerWithTitle:@"Copied"
+-                         message:@"Diagnostics copied to the clipboard. Paste it "
+-                                  "into a bug report along with your device and "
+-                                  "jailbreak."
+-                  preferredStyle:UIAlertControllerStyleAlert];
+-    [a addAction:[UIAlertAction actionWithTitle:@"OK"
+-                                          style:UIAlertActionStyleDefault
+-                                        handler:nil]];
+-    [self presentViewController:a animated:YES completion:nil];
+-}
+-
+-// -- Table ---------------------------------------------------------------
+-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tv {
+-    return self.sections.count;
+-}
+-- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s {
+-    return self.sections[s].rows.count;
+-}
+-- (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)s {
+-    return self.sections[s].header;
+-}
+-- (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)s {
+-    return self.sections[s].footer;
+-}
+-
+-- (UITableViewCell *)tableView:(UITableView *)tv
+-         cellForRowAtIndexPath:(NSIndexPath *)ip {
+-    VCamDiagRow *row = self.sections[ip.section].rows[ip.row];
+-
+-    UITableViewCell *cell = [[UITableViewCell alloc]
+-        initWithStyle:row.note.length ? UITableViewCellStyleSubtitle
+-                                      : UITableViewCellStyleValue1
+-      reuseIdentifier:nil];
+-
+-    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+-    cell.textLabel.text = row.label;
+-
+-    if (row.note.length) {
+-        // Subtitle style puts the note under the label, so the value goes in an
+-        // accessory label on the right.
+-        cell.detailTextLabel.text      = row.note;
+-        cell.detailTextLabel.font      =
+-            [UIFont preferredFontForTextStyle:UIFontTextStyleCaption1];
+-        cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+-        cell.detailTextLabel.numberOfLines = 0;
+-
+-        UILabel *v = [[UILabel alloc] init];
+-        v.text      = row.value;
+-        v.font      = [UIFont monospacedDigitSystemFontOfSize:14
+-                                                       weight:UIFontWeightMedium];
+-        v.textColor = row.valueColor ?: UIColor.secondaryLabelColor;
+-        [v sizeToFit];
+-        cell.accessoryView = v;
+-    } else {
+-        cell.detailTextLabel.text      = row.value;
+-        cell.detailTextLabel.font      =
+-            [UIFont monospacedDigitSystemFontOfSize:16 weight:UIFontWeightRegular];
+-        cell.detailTextLabel.textColor = row.valueColor ?: UIColor.secondaryLabelColor;
+-    }
+-
+-    return cell;
+-}
+-
+-@end
++// VCamDiagnosticsViewController.m -- What the daemon is actually doing
++#import "VCamDiagnosticsViewController.h"
++#import "../Shared/VCamDiagnostics.h"
++#import "../Shared/VCamSharedState.h"
++#import "../Shared/VCamConfig.h"
++#import "../Shared/VCamTypes.h"
++#import "../Shared/VCamPaths.h"
++
++#include <signal.h>
++#include <errno.h>
++
++// -- A single displayed line ----------------------------------------------
++@interface VCamDiagRow : NSObject
++@property (nonatomic, copy) NSString *label;
++@property (nonatomic, copy) NSString *value;
++@property (nonatomic, copy) NSString *note;     // shown in a second line
++@property (nonatomic, strong) UIColor *valueColor;
++@end
++@implementation VCamDiagRow
+++ (VCamDiagRow *)label:(NSString *)l value:(NSString *)v {
++    VCamDiagRow *r = [VCamDiagRow new];
++    r.label = l; r.value = v;
++    return r;
++}
+++ (VCamDiagRow *)label:(NSString *)l value:(NSString *)v
++                  note:(NSString *)n color:(UIColor *)c {
++    VCamDiagRow *r = [VCamDiagRow new];
++    r.label = l; r.value = v; r.note = n; r.valueColor = c;
++    return r;
++}
++@end
++
++@interface VCamDiagSection : NSObject
++@property (nonatomic, copy) NSString *header;
++@property (nonatomic, copy) NSString *footer;
++@property (nonatomic, copy) NSArray<VCamDiagRow *> *rows;
+++ (VCamDiagSection *)header:(NSString *)h footer:(NSString *)f
++                       rows:(NSArray *)rows;
++@end
++@implementation VCamDiagSection
+++ (VCamDiagSection *)header:(NSString *)h footer:(NSString *)f
++                       rows:(NSArray *)rows {
++    VCamDiagSection *s = [VCamDiagSection new];
++    s.header = h; s.footer = f; s.rows = rows;
++    return s;
++}
++@end
++
++// -- Hook table -----------------------------------------------------------
++typedef struct { uint32_t bit; const char *name; const char *covers; } VCamHookInfo;
++
++static const VCamHookInfo kHooks[] = {
++    { kVCamHookEmit,         "BWNodeOutput",                     "every frame; also the fallback route" },
++    { kVCamHookImageQueue,   "BWImageQueueSinkNode",             "in-process delivery" },
++    { kVCamHookRemoteQueue,  "BWRemoteQueueSinkNode",            "third-party apps" },
++    { kVCamHookPhotoEncoder, "BWPhotoEncoderNode",               "photo capture" },
++    { kVCamHookStillImage,   "BWStillImageSampleBufferSinkNode", "still delivery" },
++    { kVCamHookStillScaler,  "BWStillImageScalerNode",           "photo scaling" },
++    { kVCamHookVideoComp,    "BWVideoCompressorNode",            "movie recording" },
++    { kVCamHookAudioConv,    "BWAudioConverterNode",             "microphone audio" },
++    { kVCamHookDiscovered,   "discovered sinks",                 "runtime class discovery" },
++};
++
++@interface VCamDiagnosticsViewController ()
++@property (nonatomic, copy) NSArray<VCamDiagSection *> *sections;
++@property (nonatomic, strong) NSTimer *refreshTimer;
++@end
++
++@implementation VCamDiagnosticsViewController
++
++- (instancetype)init {
++    return [super initWithStyle:UITableViewStyleInsetGrouped];
++}
++
++- (void)viewDidLoad {
++    [super viewDidLoad];
++    self.title = @"Chẩn đoán";
++    self.navigationItem.rightBarButtonItem =
++        [[UIBarButtonItem alloc] initWithTitle:@"Sao chép"
++                                         style:UIBarButtonItemStylePlain
++                                        target:self
++                                        action:@selector(copyReport)];
++    [self rebuild];
++}
++
++- (void)viewWillAppear:(BOOL)animated {
++    [super viewWillAppear:animated];
++    // Counters move at 30Hz; twice a second is plenty to watch them climb.
++    self.refreshTimer =
++        [NSTimer scheduledTimerWithTimeInterval:0.5
++                                        repeats:YES
++                                          block:^(NSTimer *t) { [self rebuild]; }];
++}
++
++- (void)viewWillDisappear:(BOOL)animated {
++    [super viewWillDisappear:animated];
++    [self.refreshTimer invalidate];
++    self.refreshTimer = nil;
++}
++
++// -- Model ---------------------------------------------------------------
++- (void)rebuild {
++    vcam_shm_open();
++
++    VCamDiagnostics d;
++    vcam_diag_read(&d);
++
++    VCamSharedState st;
++    vcam_shm_read(&st);
++
++    uint32_t attempted = atomic_load(&d.hooksAttempted);
++    uint32_t installed = atomic_load(&d.hooksInstalled);
++    uint64_t seen      = atomic_load(&d.framesSeen);
++    uint64_t replaced  = atomic_load(&d.framesReplaced);
++    uint64_t driven    = atomic_load(&d.framesDriven);
++    uint32_t tier      = atomic_load(&d.activeTier);
++    uint32_t variants  = atomic_load(&d.variantCount);
++    uint32_t renders   = atomic_load(&d.renders);
++    uint32_t cacheHits = atomic_load(&d.cacheHits);
++    uint32_t declined  = atomic_load(&d.declinedFormat);
++    uint32_t iosVer    = atomic_load(&d.iosVersion);
++    uint32_t lastErr   = atomic_load(&d.lastError);
++    uint32_t pid       = atomic_load(&d.daemonPid);
++
++    NSMutableArray<VCamDiagSection *> *out = [NSMutableArray array];
++
++    // ---- Daemon ------------------------------------------------------
++    BOOL daemonAlive = (pid != 0) && (kill((pid_t)pid, 0) == 0 || errno == EPERM);
++
++    // The breadcrumb is the key to telling the failure modes apart. The daemon
++    // drops it to a plain plist the moment its constructor runs -- before shared
++    // memory, which is the thing most likely to fail. So:
++    //   no breadcrumb        -> the dylib never loaded into cameracaptured
++    //   breadcrumb step<live -> it loaded but stalled (step says where)
++    // Unlike the live diagnostics, this survives a shared-memory failure,
++    // because it does not live in shared memory.
++    NSDictionary *crumb =
++        [NSDictionary dictionaryWithContentsOfFile:VCamBreadcrumbPath()];
++    NSString *crumbStep = crumb[@"step"];
++    NSString *crumbProc = crumb[@"process"];
++    NSTimeInterval crumbAge =
++        crumb ? ([NSDate date].timeIntervalSince1970 - [crumb[@"at"] doubleValue]) : -1;
++
++    NSString *loadState;
++    UIColor  *loadColor;
++    NSString *daemonFooter;
++    if (daemonAlive) {
++        loadState = @"Có"; loadColor = UIColor.systemGreenColor;
++        daemonFooter = nil;
++    } else if (crumb) {
++        // The dylib definitely loaded -- it wrote this. It just did not finish.
++        loadState = [NSString stringWithFormat:@"Đã nạp, bị kẹt ở bước “%@”",
++                     crumbStep ?: @"?"];
++        loadColor = UIColor.systemOrangeColor;
++        if ([crumbStep isEqualToString:@"shm-failed"]) {
++            daemonFooter = @"Thư viện đã nạp vào dịch vụ camera nhưng không mở được bộ nhớ dùng chung. Hãy kiểm tra quyền truy cập tệp bộ nhớ dùng chung.";
++        } else if ([crumbStep isEqualToString:@"killswitch"]) {
++            daemonFooter = @"Thư viện đã nạp và khóa an toàn đang bật. Có thể mở khóa trong mục An toàn sau khi xử lý nguyên nhân.";
++        } else {
++            daemonFooter = @"Thư viện đã nạp nhưng chưa chạy xong. Xem bước đã thực hiện ở trên.";
++        }
++    } else {
++        loadState = @"Không"; loadColor = UIColor.systemRedColor;
++        daemonFooter = @"Chưa thấy thư viện phản hồi từ dịch vụ camera. Mở ứng dụng Camera và kiểm tra lại. Nếu vừa cài tweak, hãy khởi động lại không gian người dùng.";
++    }
++
++    NSMutableArray<VCamDiagRow *> *daemonRows = [NSMutableArray arrayWithObject:
++        [VCamDiagRow label:@"Thư viện đã nạp"
++                     value:loadState
++                      note:(crumb && !daemonAlive && crumbProc)
++                             ? [NSString stringWithFormat:@"trong %@, %.0f giây trước",
++                                 crumbProc, crumbAge]
++                             : nil
++                     color:loadColor]];
++
++    [daemonRows addObjectsFromArray:@[
++        [VCamDiagRow label:@"Đang báo trạng thái"
++                     value:daemonAlive ? @"Có" : @"Không"
++                      note:nil
++                     color:daemonAlive ? UIColor.systemGreenColor : nil],
++        [VCamDiagRow label:@"Tiến trình" value:pid ? [NSString stringWithFormat:@"%u", pid]
++                                                : @"—"],
++        [VCamDiagRow label:@"iOS"
++                     value:iosVer ? [NSString stringWithFormat:@"%u.%u",
++                                      iosVer >> 16, iosVer & 0xFFFF]
++                                  : @"—"],
++        [VCamDiagRow label:@"Tầng cấp khung hình"
++                     value:[NSString stringWithFormat:@"%u — %s",
++                             tier, vcam_diag_tier_name(tier)]
++                      note:tier == VCamTierSinkHooks
++                             ? nil
++                             : @"Đã chuyển khỏi đường truyền ưu tiên"
++                     color:tier == VCamTierSinkHooks ? nil
++                                                     : UIColor.systemOrangeColor],
++        [VCamDiagRow label:@"Lỗi gần nhất"
++                     value:[NSString stringWithFormat:@"%s",
++                             vcam_diag_error_name(lastErr)]
++                      note:nil
++                     color:lastErr == VCamDiagErrorNone ? nil
++                                                        : UIColor.systemRedColor],
++    ]];
++
++    [out addObject:[VCamDiagSection header:@"Dịch vụ camera"
++                                    footer:daemonFooter
++                                      rows:daemonRows]];
++
++    // ---- Frames ------------------------------------------------------
++    // The headline numbers. Seen with nothing replaced AND nothing declined is
++    // the symptom of a real interception failure; declined frames are a
++    // deliberate, safe pass-through of a format we will not fake.
++    uint64_t declinedCount = atomic_load(&d.framesDeclined);
++    uint64_t delivered = replaced + driven;
++    BOOL substituting  = delivered > 0;
++    NSString *framesFooter;
++    if (!st.enabled) {
++        framesFooter = @"Vincent Cam đang tắt.";
++    } else if (st.paused) {
++        framesFooter = @"Vincent Cam đang tạm dừng và sử dụng camera thật.";
++    } else if (seen == 0) {
++        framesFooter = @"Chưa nhận được khung hình. Mở ứng dụng Camera rồi xem lại các bộ đếm.";
++    } else if (!substituting && declinedCount > 0) {
++        framesFooter = @"Ứng dụng yêu cầu định dạng điểm ảnh mà Vincent Cam chưa hỗ trợ, chẳng hạn HDR 10 bit hoặc dữ liệu độ sâu. Các khung hình đó được tính ở mục Đã bỏ qua.";
++    } else if (!substituting) {
++        framesFooter = @"Đã có khung hình đi qua nhưng chưa ghi nhận lượt thay thế hay bỏ qua. Xem các điểm tích hợp ở bên dưới.";
++    } else {
++        framesFooter = @"Đã thay là số khung hình được thay thế. Đã đẩy là số khung do bộ hẹn giờ cấp khi luồng bị treo. Đã bỏ qua là số khung hình được giữ nguyên.";
++    }
++
++    [out addObject:[VCamDiagSection header:@"Khung hình" footer:framesFooter rows:@[
++        [VCamDiagRow label:@"Đã nhận"     value:[self formatCount:seen]],
++        [VCamDiagRow label:@"Đã thay"
++                     value:[self formatCount:replaced]
++                      note:nil
++                     color:substituting ? UIColor.systemGreenColor
++                                        : (seen && st.enabled && !st.paused && !declinedCount
++                                            ? UIColor.systemRedColor : nil)],
++        [VCamDiagRow label:@"Đã đẩy"   value:[self formatCount:driven]],
++        [VCamDiagRow label:@"Đã bỏ qua"
++                     value:[self formatCount:declinedCount]
++                      note:nil
++                     color:declinedCount ? UIColor.systemOrangeColor : nil],
++    ]]];
++
++    // ---- Hooks -------------------------------------------------------
++    NSMutableArray<VCamDiagRow *> *hookRows = [NSMutableArray array];
++    int installedCount = 0, attemptedCount = 0;
++
++    for (size_t i = 0; i < VCAM_ARRAY_SIZE(kHooks); i++) {
++        BOOL wasAttempted = (attempted & kHooks[i].bit) != 0;
++        BOOL isInstalled  = (installed & kHooks[i].bit) != 0;
++        if (isInstalled)  installedCount++;
++        if (wasAttempted) attemptedCount++;
++
++        NSString *state;
++        UIColor  *color;
++        if (isInstalled)        { state = @"Đã gắn"; color = UIColor.systemGreenColor; }
++        else if (wasAttempted)  { state = @"Lỗi";    color = UIColor.systemOrangeColor; }
++        else                    { state = @"Không có";    color = UIColor.secondaryLabelColor; }
++
++        [hookRows addObject:[VCamDiagRow label:@(kHooks[i].name)
++                                         value:state
++                                          note:@(kHooks[i].covers)
++                                         color:color]];
++    }
++
++    // "4 of 6" is more useful than "4": the denominator is how many of these
++    // classes exist on this iOS release at all.
++    [out addObject:[VCamDiagSection
++        header:[NSString stringWithFormat:@"Điểm tích hợp — đã gắn %d/%d",
++                 installedCount, attemptedCount]
++        footer:@"Không có: lớp tương ứng không hiện diện trên bản iOS này. Lỗi: lớp có mặt nhưng chữ ký phương thức không khớp."
++          rows:hookRows]];
++
++    // ---- Rendering ---------------------------------------------------
++    NSString *declinedStr = @"Không";
++    if (declined) {
++        char fourcc[5] = {
++            (char)((declined >> 24) & 0xFF), (char)((declined >> 16) & 0xFF),
++            (char)((declined >>  8) & 0xFF), (char)( declined        & 0xFF), 0
++        };
++        for (int i = 0; i < 4; i++) {
++            if (fourcc[i] < 32 || fourcc[i] > 126) fourcc[i] = '?';
++        }
++        declinedStr = @(fourcc);
++    }
++
++    [out addObject:[VCamDiagSection
++        header:@"Dựng khung hình"
++        footer:@"Mỗi kích thước đầu ra được dựng một lần cho mỗi khung nguồn và lưu vào bộ đệm. Định dạng bị bỏ qua là định dạng Vincent Cam chưa hỗ trợ."
++          rows:@[
++        [VCamDiagRow label:@"Kích thước trong bộ đệm" value:[NSString stringWithFormat:@"%u", variants]],
++        [VCamDiagRow label:@"Lượt dựng"       value:[self formatCount:renders]],
++        [VCamDiagRow label:@"Lượt dùng bộ đệm"    value:[self formatCount:cacheHits]],
++        [VCamDiagRow label:@"Định dạng bị bỏ qua"
++                     value:declinedStr
++                      note:nil
++                     color:declined ? UIColor.systemOrangeColor : nil],
++    ]]];
++
++    // ---- Configuration echo -----------------------------------------
++    // Read back from shared memory rather than the plist, so this confirms what
++    // the daemon is actually seeing rather than what the app believes.
++    [out addObject:[VCamDiagSection
++        header:@"Cài đặt dịch vụ camera đang nhận"
++        footer:@"Các giá trị đọc trực tiếp từ bộ nhớ dùng chung của dịch vụ camera."
++          rows:@[
 +        [VCamDiagRow label:@"Đã bật"   value:st.enabled ? @"Có" : @"Không"],
 +        [VCamDiagRow label:@"Đang tạm dừng"    value:st.paused  ? @"Có" : @"Không"],
 +        [VCamDiagRow label:@"Nguồn"    value:st.sourceType == VCamSourceVideo ? @"Video"
@@ -2047,90 +4606,151 @@
 +                     value:st.perAppEnabled ? (st.clientAllowed ? @"Có" : @"Không")
 +                                            : @"Không áp dụng (toàn hệ thống)"],
 +        [VCamDiagRow label:@"Bong bóng đang phản hồi" value:st.hudAlive ? @"Có" : @"Không"],
-     ]]];
- 
-     // ---- Capture graph ----------------------------------------------
-@@ -357,14 +330,14 @@
-             if (![line hasPrefix:@"["]) continue;   // skip comments/blanks
-             total++;
-             if (![line containsString:@"[*]"]) continue;   // show recording-ish
--            // "[R][ ][*] BWSomeNode" -> flags + name
--            NSRange sp = [line rangeOfString:@" "];
++    ]]];
++
++    // ---- Capture graph ----------------------------------------------
++    // Nodes the daemon found. The ones flagged recording-related ([*]) and not
++    // marked hooked are the candidates for why a recorded clip still captures
++    // the real camera. Full list is in Copy.
++    NSString *graph = [NSString stringWithContentsOfFile:VCamGraphDumpPath()
++                                                encoding:NSUTF8StringEncoding
++                                                   error:nil];
++    if (graph.length) {
++        NSMutableArray<VCamDiagRow *> *graphRows = [NSMutableArray array];
++        NSUInteger total = 0;
++        for (NSString *line in [graph componentsSeparatedByString:@"\n"]) {
++            if (![line hasPrefix:@"["]) continue;   // skip comments/blanks
++            total++;
++            if (![line containsString:@"[*]"]) continue;   // show recording-ish
 +            // Split before the class name. The bracketed flags also contain spaces.
 +            NSString *entry = [line stringByTrimmingCharactersInSet:
 +                                NSCharacterSet.whitespaceAndNewlineCharacterSet];
 +            NSRange sp = [entry rangeOfCharacterFromSet:NSCharacterSet.whitespaceCharacterSet
 +                                               options:NSBackwardsSearch];
-             if (sp.location == NSNotFound) continue;
--            NSString *flags = [line substringToIndex:sp.location];
--            NSString *name  = [[line substringFromIndex:sp.location + 1]
--                               stringByTrimmingCharactersInSet:
--                                   NSCharacterSet.whitespaceCharacterSet];
--            BOOL nodeRenders = [flags hasPrefix:@"[R]"];
++            if (sp.location == NSNotFound) continue;
 +            NSString *name = [entry substringFromIndex:sp.location + 1];
 +            BOOL nodeRenders = [entry hasPrefix:@"[R]"];
-             [graphRows addObject:
-                 [VCamDiagRow label:name
-                              value:nodeRenders ? @"render" : @"—"
-@@ -372,16 +345,13 @@
-                              color:nodeRenders ? nil : UIColor.secondaryLabelColor]];
-         }
-         if (graphRows.count == 0) {
--            [graphRows addObject:[VCamDiagRow label:@"No recording-related nodes"
++            [graphRows addObject:
++                [VCamDiagRow label:name
++                             value:nodeRenders ? @"render" : @"—"
++                              note:nil
++                             color:nodeRenders ? nil : UIColor.secondaryLabelColor]];
++        }
++        if (graphRows.count == 0) {
 +            [graphRows addObject:[VCamDiagRow label:@"Không có nút xử lý liên quan đến quay video"
-                                              value:@""]];
-         }
-         [out addObject:[VCamDiagSection
--            header:[NSString stringWithFormat:@"Capture Graph — %lu nodes",
++                                             value:@""]];
++        }
++        [out addObject:[VCamDiagSection
 +            header:[NSString stringWithFormat:@"Luồng camera — %lu nút",
-                      (unsigned long)total]
--            footer:@"Recording-related nodes found on this device. A node marked "
--                    "“render” that we do not yet hook is the likely reason a "
--                    "recorded video still shows the real camera. Use Copy for the "
--                    "full node list."
++                     (unsigned long)total]
 +            footer:@"Danh sách nút liên quan đến quay video trên thiết bị. Bấm Sao chép để lấy danh sách đầy đủ."
-               rows:graphRows]];
-     }
- 
-@@ -402,14 +372,16 @@
- // -- Copy a report -------------------------------------------------------
- - (void)copyReport {
-     NSMutableString *s = [NSMutableString string];
--    [s appendString:@"Wam Bam VCam diagnostics\n"];
--    [s appendFormat:@"app version %@\n\n",
++              rows:graphRows]];
++    }
++
++    self.sections = out;
++    [self.tableView reloadData];
++}
++
++- (NSString *)formatCount:(uint64_t)n {
++    static NSNumberFormatter *f;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        f = [NSNumberFormatter new];
++        f.numberStyle = NSNumberFormatterDecimalStyle;
++    });
++    return [f stringFromNumber:@(n)];
++}
++
++// -- Copy a report -------------------------------------------------------
++- (void)copyReport {
++    NSMutableString *s = [NSMutableString string];
 +    [s appendString:@"Chẩn đoán Vincent Cam\n"];
 +    [s appendFormat:@"Phiên bản ứng dụng %@\n\n",
-         NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] ?: @"?"];
- 
-     for (VCamDiagSection *sec in self.sections) {
-         [s appendFormat:@"== %@ ==\n", sec.header];
-         for (VCamDiagRow *r in sec.rows) {
--            [s appendFormat:@"  %-22s %@\n", r.label.UTF8String, r.value];
++        NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] ?: @"?"];
++
++    for (VCamDiagSection *sec in self.sections) {
++        [s appendFormat:@"== %@ ==\n", sec.header];
++        for (VCamDiagRow *r in sec.rows) {
 +            NSUInteger padding = r.label.length < 22 ? 22 - r.label.length : 0;
 +            NSString *gap = [@"" stringByPaddingToLength:padding withString:@" " startingAtIndex:0];
 +            [s appendFormat:@"  %@%@ %@\n", r.label, gap, r.value];
-         }
-         [s appendString:@"\n"];
-     }
-@@ -420,7 +392,7 @@
-                                                 encoding:NSUTF8StringEncoding
-                                                    error:nil];
-     if (graph.length) {
--        [s appendString:@"== Full capture graph ==\n"];
++        }
++        [s appendString:@"\n"];
++    }
++
++    // The full capture-graph dump -- every node, not just the recording-related
++    // ones shown on screen -- so the whole graph can be read off one copy.
++    NSString *graph = [NSString stringWithContentsOfFile:VCamGraphDumpPath()
++                                                encoding:NSUTF8StringEncoding
++                                                   error:nil];
++    if (graph.length) {
 +        [s appendString:@"== Toàn bộ luồng camera ==\n"];
-         [s appendString:graph];
-         [s appendString:@"\n"];
-     }
-@@ -428,10 +400,8 @@
-     UIPasteboard.generalPasteboard.string = s;
- 
-     UIAlertController *a = [UIAlertController
--        alertControllerWithTitle:@"Copied"
--                         message:@"Diagnostics copied to the clipboard. Paste it "
--                                  "into a bug report along with your device and "
--                                  "jailbreak."
++        [s appendString:graph];
++        [s appendString:@"\n"];
++    }
++
++    UIPasteboard.generalPasteboard.string = s;
++
++    UIAlertController *a = [UIAlertController
 +        alertControllerWithTitle:@"Đã sao chép"
 +                         message:@"Đã sao chép chẩn đoán. Khi báo lỗi, gửi kèm mẫu iPhone, bản iOS và công cụ jailbreak."
-                   preferredStyle:UIAlertControllerStyleAlert];
-     [a addAction:[UIAlertAction actionWithTitle:@"OK"
-                                           style:UIAlertActionStyleDefault
++                  preferredStyle:UIAlertControllerStyleAlert];
++    [a addAction:[UIAlertAction actionWithTitle:@"OK"
++                                          style:UIAlertActionStyleDefault
++                                        handler:nil]];
++    [self presentViewController:a animated:YES completion:nil];
++}
++
++// -- Table ---------------------------------------------------------------
++- (NSInteger)numberOfSectionsInTableView:(UITableView *)tv {
++    return self.sections.count;
++}
++- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s {
++    return self.sections[s].rows.count;
++}
++- (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)s {
++    return self.sections[s].header;
++}
++- (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)s {
++    return self.sections[s].footer;
++}
++
++- (UITableViewCell *)tableView:(UITableView *)tv
++         cellForRowAtIndexPath:(NSIndexPath *)ip {
++    VCamDiagRow *row = self.sections[ip.section].rows[ip.row];
++
++    UITableViewCell *cell = [[UITableViewCell alloc]
++        initWithStyle:row.note.length ? UITableViewCellStyleSubtitle
++                                      : UITableViewCellStyleValue1
++      reuseIdentifier:nil];
++
++    cell.selectionStyle = UITableViewCellSelectionStyleNone;
++    cell.textLabel.text = row.label;
++
++    if (row.note.length) {
++        // Subtitle style puts the note under the label, so the value goes in an
++        // accessory label on the right.
++        cell.detailTextLabel.text      = row.note;
++        cell.detailTextLabel.font      =
++            [UIFont preferredFontForTextStyle:UIFontTextStyleCaption1];
++        cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
++        cell.detailTextLabel.numberOfLines = 0;
++
++        UILabel *v = [[UILabel alloc] init];
++        v.text      = row.value;
++        v.font      = [UIFont monospacedDigitSystemFontOfSize:14
++                                                       weight:UIFontWeightMedium];
++        v.textColor = row.valueColor ?: UIColor.secondaryLabelColor;
++        [v sizeToFit];
++        cell.accessoryView = v;
++    } else {
++        cell.detailTextLabel.text      = row.value;
++        cell.detailTextLabel.font      =
++            [UIFont monospacedDigitSystemFontOfSize:16 weight:UIFontWeightRegular];
++        cell.detailTextLabel.textColor = row.valueColor ?: UIColor.secondaryLabelColor;
++    }
++
++    return cell;
++}
++
++@end
