@@ -1,11 +1,11 @@
-name: Vincent Cam p420 with 1x photo panning
+name: Vincent Cam p420 with photo panning at any zoom
 
 on:
   push:
     branches: [hud-vi-roothide]
     paths:
       - .github/workflows/vincent-p420-pan1x.yml
-      - Vincent-Cam-P420-Pan1x-1.0.0-vi-p420-5-Source.zip
+      - Vincent-Cam-P420-PanAllZoom-1.0.0-vi-p420-6-Source.zip
 
 permissions:
   contents: read
@@ -37,7 +37,7 @@ jobs:
           if [ ! -e "$THEOS/sdks/iPhoneOS$sdk_version.sdk" ]; then
             ln -snf "$sdk_path" "$THEOS/sdks/iPhoneOS$sdk_version.sdk"
           fi
-          unzip -q Vincent-Cam-P420-Pan1x-1.0.0-vi-p420-5-Source.zip -d source
+          unzip -q Vincent-Cam-P420-PanAllZoom-1.0.0-vi-p420-6-Source.zip -d source
           chmod 0755 source/layout/DEBIAN/postinst source/layout/DEBIAN/prerm source/layout/DEBIAN/postrm
           python3 - <<'PY'
           from pathlib import Path
@@ -52,9 +52,9 @@ jobs:
             TARGET_CODESIGN=/usr/bin/codesign 'TARGET_CODESIGN_FLAGS=--force --sign - --timestamp=none'
           set -- source/packages/*.deb
           test "$#" -eq 1 && test -f "$1"
-          cp "$1" dist/Vincent-Cam-1.0.0-vi-p420-5-roothide.deb
+          cp "$1" dist/Vincent-Cam-1.0.0-vi-p420-6-roothide.deb
       - uses: actions/upload-artifact@v4
         with:
-          name: vincent-p420-pan1x-roothide
+          name: vincent-p420-pan-all-zoom-roothide
           path: dist/*.deb
           if-no-files-found: error
