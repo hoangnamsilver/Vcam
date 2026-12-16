@@ -37,12 +37,19 @@ jobs:
           if [ ! -e "$THEOS/sdks/iPhoneOS$sdk_version.sdk" ]; then
             ln -snf "$sdk_path" "$THEOS/sdks/iPhoneOS$sdk_version.sdk"
           fi
-          if ! command -v ldid >/dev/null 2>&1; then
-            brew install ldid
-          fi
           unzip -q Vincent-Cam-P420-Pan1x-1.0.0-vi-p420-5-Source.zip -d source
           chmod 0755 source/layout/DEBIAN/postinst source/layout/DEBIAN/prerm source/layout/DEBIAN/postrm
-          make -C source package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("source/Makefile")
+          before = 'ldid -S$(THEOS_PROJECT_DIR)/VCamApp/entitlements.plist "$$APP"'
+          after = '/usr/bin/codesign --force --sign - --timestamp=none --entitlements $(THEOS_PROJECT_DIR)/VCamApp/entitlements.plist "$$APP"'
+          text = path.read_text()
+          assert text.count(before) == 1
+          path.write_text(text.replace(before, after))
+          PY
+          make -C source package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide \
+            TARGET_CODESIGN=/usr/bin/codesign 'TARGET_CODESIGN_FLAGS=--force --sign - --timestamp=none'
           set -- source/packages/*.deb
           test "$#" -eq 1 && test -f "$1"
           cp "$1" dist/Vincent-Cam-1.0.0-vi-p420-5-roothide.deb
