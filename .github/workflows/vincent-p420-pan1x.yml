@@ -1,0 +1,53 @@
+name: Vincent Cam p420 with 1x photo panning
+
+on:
+  push:
+    branches: [hud-vi-roothide]
+    paths:
+      - .github/workflows/vincent-p420-pan1x.yml
+      - Vincent-Cam-P420-Pan1x-1.0.0-vi-p420-5-Source.zip
+
+permissions:
+  contents: read
+
+jobs:
+  build-roothide:
+    runs-on: macos-26-intel
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Restore Theos
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/theos
+          key: theos-roothide-${{ runner.os }}-v2
+      - name: Install Theos if needed
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: git clone --recursive https://github.com/roothide/theos.git "$HOME/theos"
+      - name: Build source archive
+        run: |
+          set -euo pipefail
+          export THEOS="$HOME/theos"
+          sdk_path="$(xcrun --sdk iphoneos --show-sdk-path)"
+          sdk_version="$(xcrun --sdk iphoneos --show-sdk-version)"
+          mkdir -p "$THEOS/sdks" source dist
+          if [ ! -e "$THEOS/sdks/iPhoneOS$sdk_version.sdk" ]; then
+            ln -snf "$sdk_path" "$THEOS/sdks/iPhoneOS$sdk_version.sdk"
+          fi
+          if ! command -v ldid >/dev/null 2>&1; then
+            brew install ldid
+          fi
+          unzip -q Vincent-Cam-P420-Pan1x-1.0.0-vi-p420-5-Source.zip -d source
+          chmod 0755 source/layout/DEBIAN/postinst source/layout/DEBIAN/prerm source/layout/DEBIAN/postrm
+          make -C source package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide
+          set -- source/packages/*.deb
+          test "$#" -eq 1 && test -f "$1"
+          cp "$1" dist/Vincent-Cam-1.0.0-vi-p420-5-roothide.deb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vincent-p420-pan1x-roothide
+          path: dist/*.deb
+          if-no-files-found: error
